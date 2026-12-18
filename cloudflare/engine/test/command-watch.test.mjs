@@ -86,7 +86,7 @@ test('the BASH_ENV hook makes every agent shell the first OOM victim', () => {
 
 test('the runner watches every backend CLI and passes the hook to it', async () => {
   const runner = await readFile(new URL('../container/agent-runner.mjs', import.meta.url), 'utf8')
-  assert.match(runner, /env: \{ \.\.\.env, BASH_ENV: commandEnvironmentPath \}/)
+  assert.match(runner, /env: \{ \.\.\.withoutAdvisorCredentials\(env, request\.advisor, agentOwnBindings\), BASH_ENV: commandEnvironmentPath \}/)
   assert.match(runner, /watchCommands\(\{ cliPid: child\.pid, uid: 10001, maxAgeMs: request\.commandTimeoutMs/)
   assert.match(runner, /settled = true\n {6}stopWatching\(\)/)
 })
@@ -131,7 +131,9 @@ test('stops agent-user processes round by round until none remain, with a bounde
 test('the runner stops agent processes once, after its last launch and before it reads outputs (T2)', async () => {
   const runner = await readFile(new URL('../container/agent-runner.mjs', import.meta.url), 'utf8')
   const stopAt = runner.indexOf('await stopAgentProcesses({ uid: 10001 })')
-  assert.equal(runner.split('stopAgentProcesses(').length, 2)
+  // Once for the agent user, and once before it for the advisor's queries (UID 10002).
+  assert.equal(runner.split('stopAgentProcesses(').length, 3)
+  assert.ok(runner.indexOf('await stopAgentProcesses({ uid: ADVISOR_UID })') < stopAt)
   // After every launch, including the whole Claude rotation loop, and outside execute().
   assert.ok(stopAt > runner.lastIndexOf("execute('setpriv'"))
   assert.ok(stopAt > runner.indexOf('await runClaudeAccounts('))

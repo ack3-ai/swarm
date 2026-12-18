@@ -1,14 +1,14 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process'
-import { readFile, writeFile } from 'node:fs/promises'
+import { readFile, rm, writeFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { claudeUsage } from './claude-usage.mjs'
 import { runClaudeAccounts } from './claude-accounts.mjs'
 import { readCodexSubscription } from './codex-subscription.mjs'
-import { attemptWaitWindow, latestSubscriptionLimits, subscriptionSwitches, subscriptionWaitStatusReader,
-  subscriptionWaits } from './subscription-limits.mjs'
+import { attemptWaitWindow, completedWaitReader, latestSubscriptionLimits, subscriptionSwitches, subscriptionWaitStatusReader,
+  subscriptionWaits, TIME_BUDGET_WAITS_PATH } from './subscription-limits.mjs'
 import { codexProviderFailure, codexUsage } from './codex-usage.mjs'
-import { dshUsage } from './dsh-usage.mjs'
+import { dshStalledRequests, dshUsage } from './dsh-usage.mjs'
 import { dshCost } from './dsh-cost.mjs'
 import { claudeNativeSearchEvidence, codexNativeSearchEvidence, codexExaSearchEvidence, dshNativeSearchAttempted, dshNativeSearchEvidence,
   readCodexNativeJournal } from './native-search-evidence.mjs'
@@ -19,6 +19,7 @@ import { collectAgentOutputFiles, prepareOutputFolders, redactOutputCredentials 
 import { stopAgentProcesses, watchCommands } from './command-watch.mjs'
 import { readScratchRetained, scratchEvidenceBundle, validateScratchCapture } from './scratch-evidence.mjs'
 import { startSearchRecord } from './search-record.mjs'
+import { ADVISOR_UID, advisorCredentialsPresent, startAdvisorBroker, validAdvisorRequest, withoutAdvisorCredentials } from './advisor.mjs'
 
 // Agents run as UID 10001. Durable Object containers keep root capabilities across
 // a user change unless they are dropped, and file permissions would not apply.
@@ -58,6 +59,15 @@ if (request.claudeAccounts !== undefined && !(request.backend === 'claude' && va
     && request.claudeAccounts.slice(1).every(name => process.env[name]?.startsWith('sk-ant-oat')))) {
   throw new Error('invalid Claude account list')
 }
+// The advisor's credentials stay in this root process; the agent gets none of them, except a binding it uses
+// itself (its own API key, Claude accounts or search key), which it already holds.
+if (request.advisor !== undefined && !(validAdvisorRequest(request.advisor)
+    && advisorCredentialsPresent(request.advisor, process.env))) {
+  throw new Error('invalid advisor configuration')
+}
+const agentOwnBindings = [request.connection?.apiKeyEnv, ...(request.connection === undefined ? [] : modelHeaderCredentialNames(request.connection)),
+  request.searchConnection?.apiKeyEnv, ...(request.backend === 'claude' ? ['CLAUDE_CODE_OAUTH_TOKEN', ...(request.claudeAccounts ?? [])] : [])]
+  .filter(name => typeof name === 'string')
 // Only this runner sets the quota handoff, for its own claude-runner launches.
 if (request.claudeQuotaHandoff !== undefined) throw new Error('invalid Claude quota handoff')
 if (request.commandTimeoutMs !== undefined && !(Number.isSafeInteger(request.commandTimeoutMs)
@@ -91,6 +101,23 @@ await prepareOutputFolders(request.expectedFiles)
 const searchRecord = request.submitCheck === true ? startSearchRecord(request) : undefined
 // The Codex login as the log writer reads it now; Codex may rotate its tokens during the run.
 const launchCodexCredentials = await codexAuthCredentials()
+// Quota waits do not count against the task's time budget: each completed wait is added to the file
+// ack3-time-left reads. A file from an earlier attempt is removed first.
+await rm(TIME_BUDGET_WAITS_PATH, { force: true }).catch(() => {})
+let waitedMs = 0
+let waitWrites = Promise.resolve()
+const waitReaders = { stdout: completedWaitReader(), stderr: completedWaitReader() }
+function recordWaits(stream, text) {
+  const waits = waitReaders[stream](text)
+  if (waits.length === 0) return
+  waitedMs += waits.reduce((total, wait) => total + Math.max(0, Date.parse(wait.resumedAt) - Date.parse(wait.startedAt)), 0)
+  const content = JSON.stringify({ waitedMs })
+  waitWrites = waitWrites.then(() => writeFile(TIME_BUDGET_WAITS_PATH, content, { mode: 0o444 })).catch(() => {})
+}
+// Advisor lines go to the current launch's log (set in execute).
+let advisorLog = () => {}
+const advisorBroker = request.advisor === undefined ? undefined : await startAdvisorBroker({
+  advisor: request.advisor, environment: process.env, taskPrompt: request.prompt, log: text => advisorLog(text) })
 
 /** One log file and wait-status reader for every process of this attempt (a second
  * writer would truncate the log). `env` sets which credentials the log redacts. */
@@ -104,6 +131,7 @@ async function createCapture(env) {
     logWriter,
     stdout(text) {
       logWriter.write('stdout', text)
+      recordWaits('stdout', text)
       for (const status of waitStatuses?.(text) ?? []) logWriter.status(status)
       searchRecord?.push(text)
     },
@@ -113,8 +141,10 @@ async function createCapture(env) {
 async function execute(command, args, env, input, shared) {
   const capture = shared ?? await createCapture(env)
   const { logWriter } = capture
+  advisorLog = text => logWriter.write('stderr', text)
   return new Promise(resolve => {
-    const child = spawn(command, args, { cwd: request.workingDirectory, env: { ...env, BASH_ENV: commandEnvironmentPath },
+    const child = spawn(command, args, { cwd: request.workingDirectory,
+      env: { ...withoutAdvisorCredentials(env, request.advisor, agentOwnBindings), BASH_ENV: commandEnvironmentPath },
       stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'] })
     if (input !== undefined) { child.stdin.on('error', () => {}); child.stdin.end(input) }
     // setpriv execs into the CLI, so child.pid is the agent CLI itself.
@@ -135,7 +165,7 @@ async function execute(command, args, env, input, shared) {
       stopWatching()
       attemptWaits.launchEnded()
       if (request.providerClass === 'core' && request.backend !== 'claude') {
-        const limits = await readCodexSubscription(env, {
+        const limits = await readCodexSubscription(withoutAdvisorCredentials(env, request.advisor, agentOwnBindings), {
           command: 'setpriv', prefix: [...agentUser, 'codex'],
         })
         const text = `${JSON.stringify({ type: 'subscription_limits', limits })}\n`
@@ -155,6 +185,7 @@ async function execute(command, args, env, input, shared) {
       const text = chunk.toString('utf8')
       stderr += text
       logWriter.write('stderr', text)
+      recordWaits('stderr', text)
     })
     child.on('close', code => { void finish({ code: code ?? 1, stdout, stderr }) })
     child.on('error', error => { void finish({ code: 1, stdout, stderr: `${stderr}\n${error.message}` }) })
@@ -259,12 +290,19 @@ if (request.backend === 'claude' && request.claudeAccounts !== undefined) {
     ...directUsage,
     provider: request.provider ?? null,
     ...dshCost(directUsage, request.connection?.costRates,
-      request.searchConnection !== undefined && dshNativeSearchAttempted(execution.stdout)),
+      request.searchConnection !== undefined && dshNativeSearchAttempted(execution.stdout),
+      dshStalledRequests(execution.stderr)),
   }
 } else {
   throw new Error(`unsupported provider class: ${request.providerClass}`)
 }
 
+// The advisor stops with the agent: a question still running is cut off.
+if (advisorBroker !== undefined) {
+  advisorLog = () => {}
+  await advisorBroker.close().catch(() => {})
+  await stopAgentProcesses({ uid: ADVISOR_UID }).catch(() => {})
+}
 // No agent process may outlive the attempt: it could change the outputs read below or the
 // workspace the Worker prepares next. Only here, after the last launch, never between the
 // launches of the Claude rotation loop.
@@ -278,7 +316,8 @@ const credentials = redactionCredentials(process.env, [...launchCodexCredentials
 const { files, hits: outputCredentials } = redactOutputCredentials(await collectAgentOutputFiles(request.expectedFiles), credentials)
 // submitCheck: rerun `ack3-submit`'s checks on the exact files reported, before the runner adds its own.
 const submitCheck = request.submitCheck === true
-  ? await (await import('./submit-check.mjs')).runnerSubmitCheck(files, request.taskId) : undefined
+  ? await (await import('./submit-check.mjs')).runnerSubmitCheck(files, request.taskId,
+    advisorBroker === undefined ? {} : { advisorCalls: advisorBroker.calls.length }) : undefined
 if (scratchCapture !== undefined) {
   files[scratchCapture.bundlePath] = await scratchEvidenceBundle(scratchCapture, { retained: scratchRetained,
     credentials: credentials.map(item => item.value) })
@@ -312,6 +351,7 @@ const result = {
   ...(nativeSearchEvidence === undefined ? {} : { nativeSearchEvidence }),
   ...(submitCheck === undefined ? {} : { submitCheck }),
   ...(outputCredentials.length === 0 ? {} : { outputCredentials }),
+  ...(advisorBroker === undefined ? {} : { advisorCalls: advisorBroker.calls }),
   costUsd: request.providerClass === 'additive' && Number.isFinite(usage.costUsd) ? usage.costUsd : 0,
   stderr: replaceCredentials(execution.stderr, credentials).slice(-20_000),
 }

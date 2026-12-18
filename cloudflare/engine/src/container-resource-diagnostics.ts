@@ -1,5 +1,6 @@
+import { BUILD_SNAPSHOT_LIMITS, type BuildSnapshotPlan } from './contracts.js'
 import type { SandboxClient } from './agent-sandbox-client.js'
-import type { AgentRequest } from './contracts.js'
+import type { AgentRequest, ContainerSize } from './contracts.js'
 import { canonicalJson } from './canonical.js'
 import { resolveCredentialBinding } from './release-provider-credentials.js'
 import { observedAgentAttemptUsage, PermanentRunFailure } from './run-errors.js'
@@ -11,10 +12,54 @@ export const containerCapacity = {
   diskMB: 6_000,
 } as const
 
+/** Cloudflare's custom instance limits (November 2026: at most 4 vCPU, 12 GiB and 20 GB), with at
+ * least 3 GiB of memory per vCPU, which one of its documented rule sets requires. */
+export const containerSizeLimits = { minMemoryMiB: 1_024, maxMemoryMiB: 12_288, minDiskMB: 2_000, maxDiskMB: 20_000,
+  minVcpu: 0.25, maxVcpu: 4, memoryMiBPerVcpu: 3_072 } as const
+
+/** Fill an audit's container size: 1 vCPU when the memory allows it, otherwise the largest quarter vCPU that does. */
+export function resolveContainerSize(input: { memoryMiB: number, vcpu?: number, diskMB?: number }, label = 'environment.container'): ContainerSize {
+  const limits = containerSizeLimits
+  if (!Number.isSafeInteger(input.memoryMiB) || input.memoryMiB < limits.minMemoryMiB
+    || input.memoryMiB > limits.maxMemoryMiB || input.memoryMiB % 256 !== 0) {
+    throw new TypeError(`${label}.memoryMiB must be a multiple of 256 from ${limits.minMemoryMiB} to ${limits.maxMemoryMiB}`)
+  }
+  const vcpu = input.vcpu ?? Math.min(1, Math.floor(input.memoryMiB / limits.memoryMiBPerVcpu * 4) / 4)
+  const size = { vcpu, memoryMiB: input.memoryMiB, diskMB: input.diskMB ?? containerCapacity.diskMB }
+  assertContainerSize(size, label)
+  return size
+}
+
+export function assertContainerSize(value: unknown, label = 'container size'): asserts value is ContainerSize {
+  const limits = containerSizeLimits
+  const size = value as ContainerSize
+  if (value === null || typeof value !== 'object' || Array.isArray(value)
+    || Object.keys(value).sort().join(',') !== 'diskMB,memoryMiB,vcpu') throw new TypeError(`${label} must have vcpu, memoryMiB and diskMB`)
+  if (typeof size.vcpu !== 'number' || !Number.isInteger(size.vcpu * 4) || size.vcpu < limits.minVcpu || size.vcpu > limits.maxVcpu) {
+    throw new TypeError(`${label}.vcpu must be a multiple of 0.25 from ${limits.minVcpu} to ${limits.maxVcpu}`)
+  }
+  if (!Number.isSafeInteger(size.memoryMiB) || size.memoryMiB < limits.minMemoryMiB || size.memoryMiB > limits.maxMemoryMiB
+    || size.memoryMiB % 256 !== 0) {
+    throw new TypeError(`${label}.memoryMiB must be a multiple of 256 from ${limits.minMemoryMiB} to ${limits.maxMemoryMiB}`)
+  }
+  if (size.memoryMiB < size.vcpu * limits.memoryMiBPerVcpu) {
+    throw new TypeError(`${label} needs at least ${limits.memoryMiBPerVcpu} MiB of memory per vCPU`)
+  }
+  if (!Number.isSafeInteger(size.diskMB) || size.diskMB < limits.minDiskMB || size.diskMB > limits.maxDiskMB) {
+    throw new TypeError(`${label}.diskMB must be a whole number from ${limits.minDiskMB} to ${limits.maxDiskMB}`)
+  }
+}
+
+/** The workspace note's resource line, for the size a container really has. */
+export function resourcesNote(size: ContainerSize = containerCapacity): string {
+  const gigabytes = (value: number, unit: number) => Number((value / unit).toFixed(2))
+  return `Resources: ${size.vcpu} CPU and ${gigabytes(size.memoryMiB, 1024)} GB of memory. Disk: ${gigabytes(size.diskMB, 1000)} GB in total, including dependencies and build output. Run builds and tests one job at a time (for example \`-j1\`). If memory runs out, your commands are stopped first.`
+}
+
 /** Workspace-note lines about resources and the sealed command time limit. */
-export function workspaceLimitNotes(commandTimeoutMinutes: number | undefined): string[] {
+export function workspaceLimitNotes(commandTimeoutMinutes: number | undefined, size: ContainerSize = containerCapacity): string[] {
   return [
-    `Resources: ${containerCapacity.vcpu} CPU and ${containerCapacity.memoryMiB / 1024} GB of memory. Disk: ${containerCapacity.diskMB / 1000} GB in total, including dependencies and build output. Run builds and tests one job at a time (for example \`-j1\`). If memory runs out, your commands are stopped first.`,
+    resourcesNote(size),
     ...(commandTimeoutMinutes === undefined ? [] : [
       `Command time limit: every command you start, background jobs included, is stopped after ${commandTimeoutMinutes} minutes. Split longer work, for example fewer fuzz runs or one test file at a time.`,
     ]),
@@ -276,5 +321,16 @@ export async function lookupObservationResourceLoss(input: {
   } finally {
     controller.abort()
     if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
+export function assertBuildSnapshotPlan(plan: BuildSnapshotPlan): void {
+  const { commands, timeoutMinutes } = plan
+  if (!Array.isArray(commands) || commands.length < 1 || commands.length > BUILD_SNAPSHOT_LIMITS.commands
+    || commands.some(command => typeof command !== 'string' || command.trim() === '' || command.length > BUILD_SNAPSHOT_LIMITS.commandLength)) {
+    throw new TypeError(`environment.buildSnapshot.commands must be 1 to ${BUILD_SNAPSHOT_LIMITS.commands} non-empty commands`)
+  }
+  if (!Number.isSafeInteger(timeoutMinutes) || timeoutMinutes < BUILD_SNAPSHOT_LIMITS.minMinutes || timeoutMinutes > BUILD_SNAPSHOT_LIMITS.maxMinutes) {
+    throw new TypeError(`environment.buildSnapshot.timeoutMinutes must be a whole number from ${BUILD_SNAPSHOT_LIMITS.minMinutes} to ${BUILD_SNAPSHOT_LIMITS.maxMinutes}`)
   }
 }

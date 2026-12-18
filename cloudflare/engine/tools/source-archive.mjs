@@ -3,6 +3,7 @@
 // a temporary repository, and file bytes are stored without Git filters or attributes.
 // A fixed author and date make the same archive yield the same commit and tree.
 import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { open, stat } from 'node:fs/promises'
 import { crc32, inflateRawSync } from 'node:zlib'
 
@@ -182,11 +183,10 @@ function run(command, args, environment, input) {
   })
 }
 
+// `once` rejects on 'error' while waiting and removes both listeners afterwards; separate
+// `once('drain')` and `once('error')` calls left an error listener behind for every full pipe.
 async function write(stream, chunk) {
-  if (!stream.write(chunk)) await new Promise((resolve, reject) => {
-    stream.once('drain', resolve)
-    stream.once('error', reject)
-  })
+  if (!stream.write(chunk)) await once(stream, 'drain')
 }
 
 /** Commits a ZIP's files into the bare repository `gitDirectory`; returns the commit and tree. */

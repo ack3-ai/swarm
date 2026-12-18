@@ -411,7 +411,8 @@ it.each([true])('keeps copied fork evidence independent from its source (control
   const snapshot = child.snapshot()
   snapshot.artifacts[0]!.files = [...snapshot.artifacts[0]!.files, 'snapshot-only']
   prepared.artifacts[0]!.files = [...prepared.artifacts[0]!.files, 'seed-only']
-  prepared.source.artifacts[0]!.files = [...prepared.source.artifacts[0]!.files, 'source-copy-only']
+  // The seed keeps only the source fields the archive needs, never a whole copy of the state.
+  expect('artifacts' in prepared.source || 'checkpoints' in prepared.source || 'journal' in prepared.source).toBe(false)
   prepared.checkpoint!.body.acceptedArtifacts[0]!.files = [...prepared.checkpoint!.body.acceptedArtifacts[0]!.files, 'checkpoint-copy-only']
   expect(canonicalJson(child.view())).toBe(childBefore)
   expect(canonicalJson(f.source)).toBe(original)

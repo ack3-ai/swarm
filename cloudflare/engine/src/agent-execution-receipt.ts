@@ -32,6 +32,36 @@ export interface AgentExecutionReceipt {
   submitCheck?: import('./submission-check.js').SubmitCheckReport
   /** Output files in which the runner replaced a credential value, by binding name; absent when none. Checked like submitCheck. */
   outputCredentials?: readonly OutputCredential[]
+  /** Present exactly when the task has an advisor: each question the agent asked with ack3-advise, in order. */
+  advisorCalls?: readonly AdvisorCall[]
+}
+
+export interface AdvisorCall {
+  startedAt: string
+  endedAt: string
+  /** answered: the model answered; failed: it did not; unavailable: every subscription was used up (not counted). */
+  outcome: 'answered' | 'failed' | 'unavailable'
+  /** The binding that answered (Claude account, API key or Codex login name); absent when unavailable. */
+  account?: string
+  inputTokens: number
+  outputTokens: number
+}
+
+/** Most advisor calls one receipt may hold (the advisor allows at most 20 answers and 3 failures). */
+export const ADVISOR_CALLS_MAX = 200
+
+export function validAdvisorCalls(value: unknown): boolean {
+  if (value === undefined) return true
+  return Array.isArray(value) && value.length <= ADVISOR_CALLS_MAX && value.every(call => call !== null
+    && typeof call === 'object' && !Array.isArray(call)
+    && ['startedAt', 'endedAt'].every(key => typeof call[key] === 'string' && Number.isFinite(Date.parse(call[key])))
+    && Date.parse(call.endedAt) >= Date.parse(call.startedAt)
+    && ['answered', 'failed', 'unavailable'].includes(call.outcome)
+    && (call.outcome === 'unavailable' ? call.account === undefined
+      : typeof call.account === 'string' && /^(?:CLAUDE_[A-Z0-9_]*OAUTH_TOKEN|[A-Z][A-Z0-9_]{0,119}_(?:API_KEY|AUTH_JSON))$/.test(call.account))
+    && Number.isSafeInteger(call.inputTokens) && call.inputTokens >= 0
+    && Number.isSafeInteger(call.outputTokens) && call.outputTokens >= 0
+    && Object.keys(call).every(key => ['startedAt', 'endedAt', 'outcome', 'account', 'inputTokens', 'outputTokens'].includes(key)))
 }
 
 export interface OutputCredential { path: string, name: string }
@@ -271,33 +301,36 @@ export function parseExactAgentExecutionReceipt(
   return match.status === 'exact' ? match.receipt : null
 }
 
+/** Each check an exact receipt must pass, by the field it checks; `classify` and `explain` share them. */
+const receiptChecks: readonly (readonly [string, (value: Partial<AgentExecutionReceipt>) => boolean])[] = [
+  ['requestDigest', value => /^[a-f0-9]{64}$/.test(value.requestDigest ?? '')],
+  ['exitCode', value => Number.isSafeInteger(value.exitCode)],
+  ['actorId', value => typeof value.actorId === 'string' && value.actorId.length > 0],
+  ['files', value => value.files !== null && typeof value.files === 'object' && !Array.isArray(value.files)
+    && Object.values(value.files).every(file => typeof file === 'string')],
+  ['inputTokens', value => typeof value.inputTokens === 'number' && Number.isFinite(value.inputTokens)],
+  ['outputTokens', value => typeof value.outputTokens === 'number' && Number.isFinite(value.outputTokens)],
+  ['costUsd', value => typeof value.costUsd === 'number' && Number.isFinite(value.costUsd)],
+  ['costAccountingComplete', value => value.costAccountingComplete === undefined || typeof value.costAccountingComplete === 'boolean'],
+  ['stderr', value => typeof value.stderr === 'string'],
+  ['nativeSearchEvidence', value => validNativeSearchEvidence(value.nativeSearchEvidence)],
+  ['subscriptionLimits', value => validSubscriptionLimits(value.subscriptionLimits)],
+  ['subscriptionWaits', value => validSubscriptionWaits(value.subscriptionWaits)],
+  ['subscriptionSwitches', value => validSubscriptionSwitches(value.subscriptionSwitches)],
+  ['advisorCalls', value => validAdvisorCalls(value.advisorCalls)],
+  ['providerRequests', value => value.providerRequests === undefined
+    || (Array.isArray(value.providerRequests) && value.providerRequests.length <= 2_000
+      && value.providerRequests.every(validProviderRequestTelemetry))],
+]
+
 export function classifyAgentExecutionReceipt(
   input: string,
   expectedRequestDigest: string,
 ): AgentExecutionReceiptMatch {
   try {
     const value = JSON.parse(input) as Partial<AgentExecutionReceipt>
-    if (!/^[a-f0-9]{64}$/.test(value.requestDigest ?? '')
-      || !Number.isSafeInteger(value.exitCode)
-      || typeof value.actorId !== 'string'
-      || value.actorId.length === 0
-      || value.files === null
-      || typeof value.files !== 'object'
-      || Array.isArray(value.files)
-      || !Object.values(value.files).every(file => typeof file === 'string')
-      || typeof value.inputTokens !== 'number' || !Number.isFinite(value.inputTokens)
-      || typeof value.outputTokens !== 'number' || !Number.isFinite(value.outputTokens)
-      || typeof value.costUsd !== 'number' || !Number.isFinite(value.costUsd)
-      || (value.costAccountingComplete !== undefined && typeof value.costAccountingComplete !== 'boolean')
-      || typeof value.stderr !== 'string'
-      || !validNativeSearchEvidence(value.nativeSearchEvidence)
-      || !validSubscriptionLimits(value.subscriptionLimits)
-      || !validSubscriptionWaits(value.subscriptionWaits)
-      || !validSubscriptionSwitches(value.subscriptionSwitches)
-      || (value.providerRequests !== undefined
-        && (!Array.isArray(value.providerRequests)
-          || value.providerRequests.length > 2_000
-          || !value.providerRequests.every(validProviderRequestTelemetry)))) return { status: 'invalid' }
+    if (value === null || typeof value !== 'object' || Array.isArray(value)
+      || !receiptChecks.every(([, check]) => check(value))) return { status: 'invalid' }
     const receipt = value as AgentExecutionReceipt
     return receipt.requestDigest === expectedRequestDigest
       ? { status: 'exact', receipt }
@@ -305,4 +338,15 @@ export function classifyAgentExecutionReceipt(
   } catch {
     return { status: 'invalid' }
   }
+}
+
+/** Why a receipt is not the exact one, for the operator's log: never its content, only sizes and field names. */
+export function explainAgentExecutionReceipt(input: string, expectedRequestDigest: string): string {
+  const size = `${new TextEncoder().encode(input).byteLength} bytes`
+  let value: Partial<AgentExecutionReceipt>
+  try { value = JSON.parse(input) as Partial<AgentExecutionReceipt> } catch { return `not valid JSON (${size})` }
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return `not a JSON object (${size})`
+  const failed = receiptChecks.filter(([, check]) => !check(value)).map(([name]) => name)
+  if (failed.length > 0) return `invalid ${failed.join(', ')} (${size})`
+  return value.requestDigest === expectedRequestDigest ? `exact (${size})` : `belongs to another request (${size})`
 }

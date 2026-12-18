@@ -163,7 +163,7 @@ export class CommandCustodyCollector {
       if (dispatch === null) {
         continue // Recheck after the atomic launch cutoff, before actor effects.
       }
-      await assertRecordedTaskAdmission(state, dispatch.request, digest => runs.getRelease(digest), runs.executionSources())
+      await assertRecordedTaskAdmission(state, dispatch.request, digest => runs.getRelease(digest), runs.executionSources({ shared: true }))
       if (await sha256(executionRequestBody(dispatch.request, this.env.ACK3_CODEX_WORKSPACE_ID)) !== dispatch.nativeRequestDigest) {
         throw new PermanentRunFailure('command dispatch native projection differs', 'integrity-failed')
       }

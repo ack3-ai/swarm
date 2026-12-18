@@ -1,4 +1,4 @@
-import { canonicalJson, sha256 } from './canonical.js'
+import { canonicalJson, sameCanonicalJson, sha256 } from './canonical.js'
 import type { ExperimentDefinition, RunState, RuntimeRelease } from './contracts.js'
 import { discoveryDeadline, type DiscoveryWaits } from './discovery-clock.js'
 import type { ExecutionSourceLoader } from './execution-lineage.js'
@@ -136,6 +136,6 @@ export async function loadPreparedStageFork(operation: RunOperation, loadRelease
   assertReleaseEnvironmentMatchesRuntime(seed.release.body, command.runtimeRelease)
   const machine = await RunMachine.fork(seed, state.runId, command.runtimeRelease, loadRelease, loadState, operation.acceptedAt)
   await machine.start(operation.acceptedAt)
-  if (canonicalJson(machine.view()) !== canonicalJson(state)) throw new Error('fork preparation changes the imported root')
+  if (!sameCanonicalJson(machine.view(), state)) throw new Error('fork preparation changes the imported root')
   return state
 }

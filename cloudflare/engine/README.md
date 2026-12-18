@@ -224,6 +224,33 @@ values cannot be read back, so pipe the same file through stdin to `deploy:runti
 with `ACK3_CODEX_ACCOUNT_EMAIL` set to the login's email; the helper checks that the
 file matches that email and workspace.
 
+Codex refreshes a login on start once its last refresh is 8 days old, and each refresh
+replaces the refresh token. The engine never writes a refreshed login back, so the stored
+copy then stops working for every later container. The engine checks the stored login
+before it installs it: one that names a different workspace than `ACK3_CODEX_WORKSPACE_ID`
+is refused, and one close to 8 days old is logged as `codex-login-stale`. After each Codex
+task it compares the container's login with the stored one; a refresh is logged as
+`codex-login-rotated` and recorded, with times and digests only, in R2 at
+`codex-login/rotations/<binding>.json`. Either event means: log in again and store the new
+`auth.json` as above, before the next Codex audit.
+
+**Optional: the engine renews the login itself.** Render the runtime config with
+`ACK3_CODEX_LOGIN_RENEWAL=on`, after you add a Secrets Store secret `swarm-codex-login-key`
+holding 32 random bytes in base64 (`openssl rand -base64 32`). Then:
+
+- Containers get the login without its refresh token, so no container renews it, and code
+  inside a container cannot read or replace the refresh token.
+- When the login is 6 days past its last refresh, or its access token has less than a day
+  left, the runtime that next starts a Codex task renews it with OpenAI's login service, the
+  way Codex CLI 0.165.0 does. One runtime renews at a time.
+- The renewed login must name the same account as before. It is stored encrypted with that key in R2
+  at `codex-login/<binding>/current.json`, and is logged as `codex-login-renewed`.
+- A newly uploaded login replaces the renewed one.
+- A failed renewal is logged as `codex-login-renewal-failed`. The current login is used
+  while it lasts; after that, Codex tasks fail with "log in again".
+
+Without the setting, nothing changes.
+
 Verify runtime identity, container readiness and cleanup before admitting audits.
 Once the front door is deployed:
 

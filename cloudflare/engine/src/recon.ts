@@ -1,5 +1,6 @@
 import MarkdownIt from 'markdown-it'
 import type { ArtifactRecord, ExperimentDefinition, PromptCatalog, RunState } from './contracts.js'
+import { RECON_LEADS_FILE } from './steering-check.js'
 
 // Optional recon stage: one model task researches the public web before discovery
 // and writes fixed Markdown notes that every later stage can read. Releases without
@@ -95,7 +96,9 @@ Audit objective: ${definition.policy.outcome}
 Target: /workspace/source
 Output folder: /workspace/results/recon
 
-${fill(text.reconInstructions ?? DEFAULT_RECON_INSTRUCTIONS, { FILE_LIMIT: `${RECON_FILE_MAX_BYTES / 1024} KB` })}`
+${fill(text.reconInstructions ?? DEFAULT_RECON_INSTRUCTIONS, { FILE_LIMIT: `${RECON_FILE_MAX_BYTES / 1024} KB` })}${
+  // Sealed only with reconLeads, so other releases render exactly as before.
+  text.reconLeads === undefined ? '' : `\n${text.reconLeads}`}`
 }
 
 /** Recon's own search trigger and privacy rule, in place of the generic search lines. */
@@ -127,7 +130,7 @@ function linkedFileNames(text: string): Set<string> {
 /** Repairable recon output checks: file size and the links in index.md. */
 export function reconFileIssues(files: Readonly<Record<string, string>>): string[] {
   const issues: string[] = []
-  for (const path of RECON_FILES) {
+  for (const path of [...RECON_FILES, ...(files[RECON_LEADS_FILE] === undefined ? [] : [RECON_LEADS_FILE])]) {
     const bytes = new TextEncoder().encode(files[path] ?? '').byteLength
     if (bytes > RECON_FILE_MAX_BYTES) issues.push(`recon file is too large: ${path} has ${bytes} bytes; shorten it to at most ${RECON_FILE_MAX_BYTES} bytes`)
   }
@@ -173,4 +176,12 @@ export function validateReconRelease(definition: ExperimentDefinition): void {
     } else require(tasks.every(task => task.promptKind !== 'recon'), `stage ${stage.id} may not contain a recon task`)
   }
   require(!recon || definition.nativeSearch?.enabled === true, RECON_SEARCH_REQUIRED)
+  // reconLeads: recon also writes the first leads; sealed only as true, with its step text.
+  const leads = definition.reconLeads
+  require(leads === undefined || (leads === true && recon), 'reconLeads is sealed only as true, with a recon stage')
+  require((leads === true) === (typeof definition.prompts.reconLeads === 'string' && definition.prompts.reconLeads.trim() !== ''),
+    'the reconLeads instruction is sealed exactly with reconLeads')
+  const reconTask = definition.stages.find(stage => stage.kind === 'recon')?.waves[0]?.tasks[0]
+  require(reconTask === undefined || reconTask.output.requiredFiles.includes(RECON_LEADS_FILE) === (leads === true),
+    'the recon task requires recon/leads.md exactly with reconLeads')
 }

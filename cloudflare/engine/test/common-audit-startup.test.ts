@@ -31,7 +31,8 @@ it('publishes the fork once and bootstraps its selected state using the ordinary
 it.each(['missing', 'changed'])('refuses startup when exported accepted bytes are %s', async damage => {
   const f = await fixture(), record = f.successor.artifacts[0]!, key = record.uri.slice('r2://ARTIFACTS/'.length)
   if (damage === 'missing') f.objects.delete(key)
-  else await f.bucket.put(key, 'changed retained bytes', {})
+  // The bucket lock refuses a rewrite, so change the stored bytes underneath it.
+  else f.objects.set(key, { ...f.objects.get(key)!, content: 'changed retained bytes' })
   await expect(f.start()).rejects.toThrow(/artifact content/)
   expect(await f.store.getState(f.successor.runId)).toEqual(f.successor)
   expect(f.binding.create).not.toHaveBeenCalled()

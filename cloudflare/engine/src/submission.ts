@@ -1,4 +1,5 @@
 import MarkdownIt from 'markdown-it'
+import { isSteeringTask, parseSteeringVerdict } from './steering-check.js'
 import { SUBMISSION_MAX_BYTES } from './output-limits.js'
 import type {
   ArtifactRecord,
@@ -13,6 +14,7 @@ import type {
   VerificationOutcome,
 } from './contracts.js'
 import { createNegativeReviewInput, FINAL_CUSTODY_MARKER, verificationAssignments, verificationReferences } from './protocol-transforms.js'
+import { parseSeverityFacts, reportSeverityIssues, SEVERITY_FACT_KEYS, verifiedOutcomes } from './computed-severity.js'
 import { researchObservationPrefix } from './research-scheduler.js'
 
 const markdown = new MarkdownIt({ html: false, linkify: false })
@@ -254,9 +256,11 @@ export async function readSubmission(
   if (task.promptKind === 'research') {
     const checksLeads = task.output.schema === 'ack3.research-delta.policy-v3'
     const hasNextExperiment = Object.prototype.hasOwnProperty.call(envelope, 'nextExperiment')
+    // The steering task reports no observations: its hand-off holds the lanes' assignments (steering.ts).
+    const steering = isSteeringTask(task)
     const value = completed(envelope, [
       'materialHighCriticalDelta', 'observations', ...(checksLeads ? ['leadChecks'] : []),
-      ...(hasNextExperiment ? ['nextExperiment'] : []),
+      ...(hasNextExperiment ? ['nextExperiment'] : []), ...(steering ? ['steering'] : []),
     ], issues)
     const assignment = task.research
     if (value === null || assignment === undefined) return { protocol: {}, issues: [...issues, 'research assignment is missing'] }
@@ -268,7 +272,11 @@ export async function readSubmission(
     if (typeof value.materialHighCriticalDelta !== 'boolean') {
       issues.push('submission.materialHighCriticalDelta must be boolean')
     }
-    const parsed = observations(value.observations, issues, researchObservationPrefix(task, assignment))
+    const parsed = steering ? [] : observations(value.observations, issues, researchObservationPrefix(task, assignment))
+    if (steering && (!Array.isArray(value.observations) || value.observations.length > 0)) {
+      issues.push('submission.observations must be an empty list for the steering task; put the ledger in its document')
+    }
+    const verdict = steering ? parseSteeringVerdict(value.steering, assignment.steers, issues) : undefined
     const parsedLeadChecks = checksLeads
       ? leadChecks(value.leadChecks, parsed, issues, researchObservationPrefix(task, assignment)) : undefined
     return {
@@ -280,6 +288,7 @@ export async function readSubmission(
           materialHighCriticalDelta: value.materialHighCriticalDelta,
           observations: parsed,
           ...(parsedLeadChecks === undefined ? {} : { leadChecks: parsedLeadChecks }),
+          ...(verdict === undefined ? {} : { steering: verdict }),
         },
       },
       issues,
@@ -438,8 +447,10 @@ export async function readSubmission(
     const outcomes: VerificationOutcome[] = []
     values.forEach((raw, index) => {
       const label = `submission.outcomes[${index}]`
-      const item = record(raw, label, ['reference', ...(scoped ? ['observationIds'] : []), 'behavior', 'exploitability', 'evidenceMethod', 'evidence'], issues)
+      const item = record(raw, label, ['reference', ...(scoped ? ['observationIds'] : []), 'behavior', 'exploitability', 'evidenceMethod', 'evidence',
+        ...(task.computedSeverity === true ? ['severityFacts'] : [])], issues)
       if (item === null) return
+      const severityFacts = task.computedSeverity === true ? parseSeverityFacts(item.severityFacts, `${label}.severityFacts`, issues) : undefined
       const reference = string(item.reference, `${label}.reference`, issues).toUpperCase()
       const observationIds = scoped ? strings(item.observationIds, `${label}.observationIds`, issues, false) : undefined
       const behavior = enumeration(
@@ -476,6 +487,7 @@ export async function readSubmission(
           exploitability,
           evidenceMethod,
           evidence,
+          ...(severityFacts === undefined || severityFacts === null ? {} : { severityFacts }),
           ...researchQueries(item, label, issues),
         })
       }
@@ -493,6 +505,8 @@ export async function readSubmission(
   const retainedReferences = strings(value?.retainedReferences, 'submission.retainedReferences', issues)
   const expected = reportRetainedReferences(visibleArtifacts)
   exactSet(retainedReferences, expected, 'report retained references', issues)
+  // computedSeverity: each report item's Severity line is the table's, and excluded references are not report items.
+  if (task.computedSeverity === true) issues.push(...reportSeverityIssues(files['finding-draft.md'] ?? '', verifiedOutcomes(visibleArtifacts)))
   // The final seal refuses this line; catch it here, where the reporter can still fix it.
   if ((files['finding-draft.md'] ?? '').includes(FINAL_CUSTODY_MARKER)) {
     issues.push(`finding-draft.md must not contain the reserved line ${FINAL_CUSTODY_MARKER}; remove it`)
@@ -578,7 +592,8 @@ export async function submissionTemplate(task: TaskDefinition, visibleArtifacts:
     })) })
   }
   if (task.promptKind === 'verification') {
-    const outcome = { behavior: '', exploitability: '', evidenceMethod: '', evidence: '' }
+    const outcome = { behavior: '', exploitability: '', evidenceMethod: '', evidence: '',
+      ...(task.computedSeverity === true ? { severityFacts: Object.fromEntries(SEVERITY_FACT_KEYS.map(key => [key, ''])) } : {}) }
     Object.assign(body, { outcomes: task.output.schema === 'ack3.verification.policy-v4'
       ? verificationAssignments(visibleArtifacts).map(({ reference, observationIds }) => ({ reference, observationIds, ...outcome }))
       : verificationReferences(visibleArtifacts).map(reference => ({ reference, ...outcome })) })

@@ -15,9 +15,41 @@ import {
 
 export const deterministicReportDraft = '# Audit0 evidence report\n\n## Report item\n\nC-1 records one causal defect and its supported impact paths.\n\n## Coverage, blockers, and uncertainty\n\nAll retained evidence is preserved.\n'
 
+/** The steering task: no observations; run 0 finds two new root causes, every later run only repeats, so discovery
+ * goes flat. Each run assigns every lane it steers. */
+function steeringResult(request: AgentRequest): AgentResult {
+  const assignment = request.task.research!
+  const run = assignment.wave
+  const verdict = {
+    newObservations: 2, repeats: run === 0 ? 0 : 2,
+    assignments: (assignment.steers ?? []).flatMap(pool => Array.from({ length: pool.lanes }, (_, index) => ({
+      pool: pool.pool, lane: index + 1, kind: run === 0 ? 'gap' : 'variant',
+      brief: `Run ${run}: ${pool.pool} lane ${index + 1}, look at src/HelloVault.sol withdrawal accounting.` }))),
+    covered: ['RC-1 src/HelloVault.sol withdraw: authorization (lead)'],
+  }
+  const content = ['# Steering', '', '## Repeat rate', '', `Run ${run}: ${verdict.repeats} of ${verdict.newObservations}.`, '',
+    '## Root-cause ledger', '', '| ID | Root cause |', '|---|---|', '| RC-1 | Withdrawal authorization |', '', '## Covered', '',
+    ...verdict.covered.map(item => `- ${item}`), '', '## Assignments', '',
+    ...verdict.assignments.map(value => `- ${value.pool} lane ${value.lane} (${value.kind}): ${value.brief}`), '', '## History', '',
+    `Run ${run}.`, ''].join('\n')
+  const path = request.task.output.requiredFiles[0] ?? ''
+  const leadChecks = request.task.output.schema === 'ack3.research-delta.policy-v3' ? { leadChecks: [] } : {}
+  return {
+    status: 'accepted', actorId: `stub-steering-${run}-${request.attempt}`,
+    model: request.task.model, provider: providerIdentity(request.task),
+    files: { [path]: content, [SUBMISSION_PATH]: JSON.stringify({ complete: true, materialHighCriticalDelta: false,
+      observations: [], ...leadChecks, steering: verdict }) },
+    assertions: [], protocol: { research: { role: assignment.role, buildsOn: assignment.buildsOn,
+      materialHighCriticalDelta: false, observations: [], ...leadChecks,
+      steering: verdict as NonNullable<NonNullable<AgentResult['protocol']['research']>['steering']> } },
+    inputTokens: 100, outputTokens: 50, costUsd: 0, sessionId: `session-${request.task.workspaceKey}`,
+  }
+}
+
 function researchResult(request: AgentRequest): AgentResult {
   const assignment = request.task.research
   if (assignment === undefined) throw new TypeError('missing research assignment')
+  if (assignment.role === 'steering') return steeringResult(request)
   const material = assignment.wave < 2
   const statement = assignment.wave === 0
     ? 'The withdrawal boundary requires independent authorization analysis.'
@@ -68,6 +100,8 @@ function reconResult(request: AgentRequest): AgentResult {
       'recon/project.md': '# Project\n\nPublic Solidity documentation.\n',
       'recon/dependencies.md': '# Dependencies\n\nNo public advisories found. Queries tried: solidity vault withdrawal reentrancy advisories.\n',
       'recon/attacks.md': '# Attacks\n\nReentrancy in withdrawal functions is a known bug class.\n',
+      ...(request.task.output.requiredFiles.includes('recon/leads.md')
+        ? { 'recon/leads.md': '# Leads\n\n1. src/HelloVault.sol withdraw: reentrancy before the balance update.\n' } : {}),
       [SUBMISSION_PATH]: JSON.stringify({ complete: true, researchQueries }),
     },
     assertions: [], protocol: { recon: { researchQueries } }, inputTokens: 100, outputTokens: 50, costUsd: 0,

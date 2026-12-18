@@ -1,9 +1,10 @@
 import { publishImmutableObject } from './immutable-object.js'
-import { parseStateJson } from './state-copy.js'
+import { deepFreeze, parseStateJson, readStoredJson } from './state-copy.js'
 import { assertBudgetShape } from './execution-budget.js'
 import { assertRuntimeRelease } from './runtime-release.js'
 import { assertSavedStateReference } from './run-commands.js'
 import { canonicalJson, sha256 } from './canonical.js'
+import { canonicalJsonBytes } from './canonical-bytes.js'
 import type { ArtifactRecord, AvailabilityBoundary, DiscoverySchedulerState, ReleasePackage, RejectedAttempt, RuntimeRelease, StageEndReceipt, WaveAdmission, WaveReceipt } from './contracts.js'
 import type { ImportedAvailabilityContext } from './execution-availability.js'
 import type { DiscoveryWaits } from './discovery-clock.js'
@@ -125,17 +126,34 @@ export async function readSavedWorkDigest(bucket: R2Bucket, selection: SavedWork
 }
 export async function putSavedWork(bucket: R2Bucket, value: SavedWork): Promise<string> {
   assertSavedWork(value)
-  const content = canonicalJson(value), digest = await sha256(content)
-  await publishImmutableObject(bucket, key(digest), content, digest, { sha256: digest })
+  // One UTF-8 buffer, never the archive's full canonical text (twice its size with any non-ASCII).
+  const { bytes, digest } = canonicalJsonBytes(value)
+  if (digest !== await sha256(value)) throw new Error('saved-work canonical bytes differ')
+  await publishImmutableObject(bucket, key(digest), bytes, digest, { sha256: digest })
   const selection = canonicalJson({ digest }), selectionDigest = await sha256(selection)
   await publishImmutableObject(bucket, await selectionKey(value), selection, selectionDigest, { sha256: selectionDigest })
   return digest
 }
-export async function readSavedWork(bucket: R2Bucket, digest: string): Promise<SavedWork> {
-  const object = await bucket.get(key(digest)), content = object === null ? null : await object.text()
-  if (content === null || await sha256(content) !== digest || object!.checksums.toJSON().sha256 !== digest
+/** Saved work is immutable by digest. A forked audit reads its parent's archive on every step and
+ * several times within one; read-only paths share one verified, frozen copy instead of parsing
+ * megabytes again. Custody checks (admission, startup) still read and verify the stored bytes. */
+const sharedSavedWork = new Map<string, SavedWork>()
+const sharedSavedWorkLimit = 2
+
+export async function readSavedWork(bucket: R2Bucket, digest: string, options: { shared?: boolean } = {}): Promise<SavedWork> {
+  if (options.shared === true) {
+    const shared = sharedSavedWork.get(digest)
+    if (shared !== undefined) return shared
+  }
+  const object = await bucket.get(key(digest)), stored = object === null ? null : await readStoredJson(object)
+  if (stored === null || stored.sha256 !== digest || object!.checksums.toJSON().sha256 !== digest
     || object!.customMetadata?.sha256 !== digest) throw new Error('saved-work archive is missing or changed')
-  const value = parseStateJson<SavedWork>(content)
+  const value = parseStateJson<SavedWork>(stored.text())
   assertSavedWork(value)
+  if (options.shared !== true) return value
+  deepFreeze(value)
+  sharedSavedWork.delete(digest)
+  sharedSavedWork.set(digest, value)
+  while (sharedSavedWork.size > sharedSavedWorkLimit) sharedSavedWork.delete(sharedSavedWork.keys().next().value!)
   return value
 }

@@ -6,6 +6,7 @@ import { SEARCH_REQUIREMENTS, searchCitationIssues, type SearchRequirement } fro
 import { OUTPUT_FILE_MAX_BYTES } from './output-limits.js'
 import { reconFileIssues } from './recon.js'
 import { readSubmission, SUBMISSION_PATH, type SubmissionRead } from './submission.js'
+import { isSteeringTask, steeringAdvisorIssue } from './steering-check.js'
 
 /** Written by the Worker for each submitCheck task; readable by the agent. */
 export const SUBMIT_CHECK_CONTEXT_PATH = '/control/submission-check.json'
@@ -25,7 +26,7 @@ export { canonicalJson } from './canonical.js'
 export interface SubmitCheckReport { done: boolean, issues: readonly string[] }
 
 type CheckTask = Pick<TaskDefinition, 'id' | 'providerClass' | 'promptKind' | 'output'>
-  & Partial<Pick<TaskDefinition, 'modelPool' | 'research' | 'observationPrefix' | 'perspective'>>
+  & Partial<Pick<TaskDefinition, 'modelPool' | 'research' | 'observationPrefix' | 'perspective' | 'computedSeverity' | 'advisor'>>
 
 export interface SubmitCheckContext {
   schemaVersion: 1
@@ -55,6 +56,10 @@ export function submitCheckContext(
       ...(task.research === undefined ? {} : { research: task.research }),
       ...(task.observationPrefix === undefined ? {} : { observationPrefix: task.observationPrefix }),
       ...(task.perspective === undefined ? {} : { perspective: task.perspective }),
+      // The verifier's severityFacts and the reporter's Severity lines are checked in the container too.
+      ...(task.computedSeverity === undefined ? {} : { computedSeverity: task.computedSeverity }),
+      // A steering task with an advisor must ask it before it hands off (steering-check.ts).
+      ...(task.advisor === undefined || !isSteeringTask(task) ? {} : { advisor: task.advisor }),
     },
     outputFiles: [...outputFiles],
     visibleArtifacts: artifactKinds.has(task.promptKind) ? visibleArtifacts : [],
@@ -248,6 +253,7 @@ export async function researchSourceIssues(
  */
 export async function checkSubmissionFiles(
   context: SubmitCheckContext, files: Readonly<Record<string, string>>, source: SourceTree, search?: SessionSearchRecord,
+  advisorCalls?: number,
 ): Promise<string[]> {
   // The context holds every task field these checks read.
   const task = context.task as TaskDefinition
@@ -263,5 +269,8 @@ export async function checkSubmissionFiles(
     issues.push(...await researchSourceIssues(task, files, research.observations, source))
   }
   if (search !== undefined) issues.push(...sessionSearchIssues(context, submission.protocol, search))
+  // Only the container knows the advisor calls: the agent's `ack3-submit` and the runner's final check.
+  const advisorIssue = steeringAdvisorIssue(task, advisorCalls)
+  if (advisorIssue !== undefined) issues.push(advisorIssue)
   return issues
 }

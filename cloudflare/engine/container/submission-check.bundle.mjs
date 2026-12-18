@@ -415,6 +415,92 @@ async function sha256(value) {
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
+// src/steering-check.ts
+var STEERING_ROLE = "steering";
+var STEERING_KINDS = ["gap", "variant", "deepen", "method", "continue"];
+var STEERING_BRIEF_MAX_CHARS = 1500;
+var STEERING_COVERED_MAX_ITEMS = 20;
+var STEERING_COVERED_ITEM_MAX_CHARS = 160;
+var STEERING_MAX_ASSIGNMENTS = 256;
+var RECON_LEADS_FILE = "recon/leads.md";
+var RECON_LEADS_PATH = `/workspace/accepted/${RECON_LEADS_FILE}`;
+function isSteeringTask(task) {
+  return task.promptKind === "research" && task.research?.role === STEERING_ROLE;
+}
+function parseSteeringVerdict(value, steers, issues) {
+  const label = "submission.steering";
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    issues.push(`${label} must be an object with newObservations, repeats, assignments and covered`);
+    return void 0;
+  }
+  const record2 = value;
+  const keys = ["assignments", "covered", "newObservations", "repeats"];
+  const extra = Object.keys(record2).filter((key) => !keys.includes(key));
+  if (extra.length > 0) issues.push(`${label} has unknown keys: ${extra.join(", ")}`);
+  const count = (key) => {
+    const number = record2[key];
+    if (!Number.isSafeInteger(number) || number < 0) {
+      issues.push(`${label}.${key} must be a whole number of 0 or more`);
+      return void 0;
+    }
+    return number;
+  };
+  const newObservations = count("newObservations"), repeats = count("repeats");
+  if (newObservations !== void 0 && repeats !== void 0 && repeats > newObservations) {
+    issues.push(`${label}.repeats cannot be more than newObservations`);
+  }
+  const assignments = [];
+  if (!Array.isArray(record2.assignments) || record2.assignments.length > STEERING_MAX_ASSIGNMENTS) {
+    issues.push(`${label}.assignments must be a list of at most ${STEERING_MAX_ASSIGNMENTS}`);
+  } else {
+    for (const [index, item] of record2.assignments.entries()) {
+      const at = `${label}.assignments[${index}]`;
+      if (item === null || typeof item !== "object" || Array.isArray(item) || Object.keys(item).toSorted().join() !== "brief,kind,lane,pool") {
+        issues.push(`${at} must have exactly pool, lane, kind and brief`);
+        continue;
+      }
+      const { pool, lane, kind, brief } = item;
+      const known = steers?.find((value2) => value2.pool === pool);
+      if (typeof pool !== "string" || steers !== void 0 && known === void 0) {
+        issues.push(`${at}.pool must be a pool of the Lanes table${steers === void 0 ? "" : ` (${steers.map((value2) => value2.pool).join(", ")})`}`);
+        continue;
+      }
+      if (!Number.isSafeInteger(lane) || lane < 1 || known !== void 0 && lane > known.lanes) {
+        issues.push(`${at}.lane must be a lane of pool ${pool} (1 to ${known?.lanes ?? 64})`);
+        continue;
+      }
+      if (!STEERING_KINDS.includes(kind)) {
+        issues.push(`${at}.kind must be one of ${STEERING_KINDS.join(", ")}`);
+        continue;
+      }
+      if (typeof brief !== "string" || brief.trim() === "" || brief.trim().length > STEERING_BRIEF_MAX_CHARS) {
+        issues.push(`${at}.brief must be text of at most ${STEERING_BRIEF_MAX_CHARS} characters`);
+        continue;
+      }
+      if (assignments.some((value2) => value2.pool === pool && value2.lane === lane)) {
+        issues.push(`${at}: pool ${pool} lane ${String(lane)} has more than one assignment`);
+        continue;
+      }
+      assignments.push({ pool, lane, kind, brief: brief.trim() });
+    }
+  }
+  const covered = [];
+  if (!Array.isArray(record2.covered) || record2.covered.length > STEERING_COVERED_MAX_ITEMS) {
+    issues.push(`${label}.covered must be a list of at most ${STEERING_COVERED_MAX_ITEMS} items`);
+  } else {
+    for (const [index, item] of record2.covered.entries()) {
+      if (typeof item !== "string" || item.trim() === "" || item.trim().length > STEERING_COVERED_ITEM_MAX_CHARS || /[\r\n]/.test(item.trim())) {
+        issues.push(`${label}.covered[${index}] must be one line of at most ${STEERING_COVERED_ITEM_MAX_CHARS} characters`);
+      } else covered.push(item.trim());
+    }
+  }
+  return newObservations === void 0 || repeats === void 0 ? void 0 : { newObservations, repeats, assignments, covered };
+}
+function steeringAdvisorIssue(task, advisorCalls) {
+  if (!isSteeringTask(task) || task.advisor === void 0 || advisorCalls === void 0 || advisorCalls > 0) return void 0;
+  return 'your pool has an advisor: before you hand off, ask it once to review your assignments (`ack3-advise "Review these lane assignments: what would you change, add or drop?" --file PATH:1-END` with your whole steering file), update the file and the hand-off with what you keep, then run ack3-submit again';
+}
+
 // src/native-research.ts
 var SEARCH_REQUIREMENTS = ["leads", "narrowing", "dismissals", "recon"];
 function normalizedSearchQuery(query) {
@@ -5500,7 +5586,7 @@ function linkedFileNames(text2) {
 }
 function reconFileIssues(files) {
   const issues = [];
-  for (const path of RECON_FILES) {
+  for (const path of [...RECON_FILES, ...files[RECON_LEADS_FILE] === void 0 ? [] : [RECON_LEADS_FILE]]) {
     const bytes = new TextEncoder().encode(files[path] ?? "").byteLength;
     if (bytes > RECON_FILE_MAX_BYTES) issues.push(`recon file is too large: ${path} has ${bytes} bytes; shorten it to at most ${RECON_FILE_MAX_BYTES} bytes`);
   }
@@ -5627,6 +5713,111 @@ function verificationAssignments(artifacts) {
   return [...byReference].sort(([a], [b]) => compare(a, b)).map(([reference2, ids]) => ({ reference: reference2, observationIds: [...ids].toSorted() }));
 }
 var FINAL_CUSTODY_MARKER = "<!-- ACK3_FINAL_OBSERVATION_CUSTODY_V1 -->";
+
+// src/computed-severity.ts
+var SEVERITY_FACT_CHOICES = {
+  inBaseVersion: ["yes", "no", "not-a-diff-audit"],
+  reachableInDeployment: ["yes", "no"],
+  whoCanTrigger: ["anyone", "normal-user", "privileged-role", "only-the-victim"],
+  documentedAsIntended: ["yes", "no"],
+  impact: ["stolen-funds", "locked-funds", "takeover", "unusable", "disruption", "leftover-funds", "wrong-record", "none"],
+  loss: ["large", "moderate", "small", "negligible", "none"],
+  conditions: ["none", "realistic", "rare"],
+  adminRecoverable: ["yes", "no"]
+};
+var SEVERITY_FACT_KEYS = [...Object.keys(SEVERITY_FACT_CHOICES), "evidence"];
+var COMPUTED_SEVERITIES = ["Informational", "Low", "Medium", "High", "Critical"];
+function computeSeverity(facts) {
+  if (facts.inBaseVersion === "yes") return { excluded: "pre-existing: the same code is in the base version" };
+  if (facts.reachableInDeployment === "no") return { excluded: "hypothetical: the deployment lacks the needed route, token or setting" };
+  if (facts.documentedAsIntended === "yes") return { excluded: "documented as intended" };
+  if (facts.whoCanTrigger === "privileged-role") return { excluded: "needs a privileged role" };
+  if (facts.whoCanTrigger === "only-the-victim") return { excluded: "only the victim's own action triggers it" };
+  if (["stolen-funds", "locked-funds", "takeover"].includes(facts.impact)) {
+    if (facts.loss === "none") return { severity: "Informational" };
+    if (facts.loss === "negligible" || facts.conditions === "rare" || facts.adminRecoverable === "yes") return { severity: "Low" };
+    if (facts.loss === "small") return { severity: "Medium" };
+    if (facts.loss === "large" && facts.conditions === "none" && facts.impact !== "locked-funds") return { severity: "Critical" };
+    return { severity: "High" };
+  }
+  if (facts.impact === "unusable") {
+    return { severity: facts.conditions === "rare" || facts.adminRecoverable === "yes" ? "Low" : "Medium" };
+  }
+  if (facts.impact === "disruption" || facts.impact === "leftover-funds") return { severity: "Low" };
+  return { severity: "Informational" };
+}
+function parseSeverityFacts(raw, label, issues) {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    issues.push(`${label} must be an object with ${SEVERITY_FACT_KEYS.join(", ")}`);
+    return null;
+  }
+  const value = raw;
+  const unknown = Object.keys(value).filter((key) => !SEVERITY_FACT_KEYS.includes(key));
+  if (unknown.length > 0) issues.push(`${label} has unknown fields: ${unknown.join(", ")}`);
+  let valid = unknown.length === 0;
+  for (const [key, choices] of Object.entries(SEVERITY_FACT_CHOICES)) {
+    if (!choices.includes(value[key])) {
+      issues.push(`${label}.${key} must be one of ${choices.join(", ")}`);
+      valid = false;
+    }
+  }
+  if (typeof value.evidence !== "string" || value.evidence.trim().length < 8) {
+    issues.push(`${label}.evidence must say, with file references, why each answer holds`);
+    valid = false;
+  }
+  return valid ? value : null;
+}
+var rank = (severity) => COMPUTED_SEVERITIES.indexOf(severity);
+function referenceSeverities(outcomes) {
+  const result = /* @__PURE__ */ new Map();
+  for (const outcome of outcomes) {
+    if (outcome.behavior !== "reproduced" || outcome.severityFacts === void 0) continue;
+    const verdict = computeSeverity(outcome.severityFacts);
+    const prior = result.get(outcome.reference);
+    if (prior === void 0 || "excluded" in prior && "severity" in verdict || "severity" in prior && "severity" in verdict && rank(verdict.severity) > rank(prior.severity)) {
+      result.set(outcome.reference, verdict);
+    }
+  }
+  return result;
+}
+function verifiedOutcomes(artifacts) {
+  return artifacts.filter((artifact) => artifact.status === "accepted").flatMap((artifact) => artifact.protocol.verificationOutcomes ?? []);
+}
+function reportItemReferences(heading2, known) {
+  const names = heading2.replace(/^#+\s*Report item\s+/i, "").split(":")[0] ?? "";
+  return [...new Set(names.toUpperCase().split(/[\s,;/&+]+/).filter((token) => known.has(token)))];
+}
+function writtenSeverity(line) {
+  const word = (line.replace(/^\W*Severity\W*:?\W*/i, "").trim().split(/\s+/)[0] ?? "").replace(/[^A-Za-z]/g, "").toLowerCase();
+  const name = word === "info" ? "informational" : word;
+  return COMPUTED_SEVERITIES.find((severity) => severity.toLowerCase() === name) ?? null;
+}
+function reportSeverityIssues(report, outcomes) {
+  const verdicts = referenceSeverities(outcomes);
+  const known = new Set(outcomes.map((outcome) => outcome.reference));
+  const lines = report.split("\n"), issues = [];
+  const headings = lines.map((line, index) => ({ line, index })).filter(({ line }) => /^#{1,6}\s/.test(line));
+  for (const [position, { line, index }] of headings.entries()) {
+    if (!/^##\s+Report item\s/i.test(line)) continue;
+    const level = line.match(/^#+/)[0].length;
+    const end = headings.slice(position + 1).find((next) => next.line.match(/^#+/)[0].length <= level)?.index ?? lines.length;
+    const references = reportItemReferences(line, known).filter((reference2) => verdicts.has(reference2));
+    if (references.length === 0) continue;
+    const reportable = references.map((reference2) => verdicts.get(reference2)).filter((verdict) => "severity" in verdict);
+    const heading2 = line.trim();
+    if (reportable.length === 0) {
+      issues.push(`${heading2}: not reportable by the verifier's facts (${references.map((reference2) => `${reference2}: ${verdicts.get(reference2).excluded}`).join("; ")}); list it under "Not reported" instead`);
+      continue;
+    }
+    const expected = reportable.map((verdict) => verdict.severity).reduce((highest, severity) => rank(severity) > rank(highest) ? severity : highest);
+    const severityLine = lines.slice(index + 1, end).find((text2) => /^\W*Severity\W*:/i.test(text2.trim()));
+    const written = severityLine === void 0 ? null : writtenSeverity(severityLine.trim());
+    if (written !== expected) {
+      issues.push(`${heading2}: its Severity line must say ${expected}, the computed severity (computed-severity.md)${written === null ? "" : `, not ${written}`}`);
+    }
+  }
+  return issues;
+}
 
 // src/research-scheduler.ts
 function researchPoolNamespace(poolId) {
@@ -5862,11 +6053,13 @@ async function readSubmission(task, files, visibleArtifacts) {
   if (task.promptKind === "research") {
     const checksLeads = task.output.schema === "ack3.research-delta.policy-v3";
     const hasNextExperiment = Object.prototype.hasOwnProperty.call(envelope, "nextExperiment");
+    const steering = isSteeringTask(task);
     const value2 = completed(envelope, [
       "materialHighCriticalDelta",
       "observations",
       ...checksLeads ? ["leadChecks"] : [],
-      ...hasNextExperiment ? ["nextExperiment"] : []
+      ...hasNextExperiment ? ["nextExperiment"] : [],
+      ...steering ? ["steering"] : []
     ], issues);
     const assignment = task.research;
     if (value2 === null || assignment === void 0) return { protocol: {}, issues: [...issues, "research assignment is missing"] };
@@ -5877,7 +6070,11 @@ async function readSubmission(task, files, visibleArtifacts) {
     if (typeof value2.materialHighCriticalDelta !== "boolean") {
       issues.push("submission.materialHighCriticalDelta must be boolean");
     }
-    const parsed = observations(value2.observations, issues, researchObservationPrefix(task, assignment));
+    const parsed = steering ? [] : observations(value2.observations, issues, researchObservationPrefix(task, assignment));
+    if (steering && (!Array.isArray(value2.observations) || value2.observations.length > 0)) {
+      issues.push("submission.observations must be an empty list for the steering task; put the ledger in its document");
+    }
+    const verdict = steering ? parseSteeringVerdict(value2.steering, assignment.steers, issues) : void 0;
     const parsedLeadChecks = checksLeads ? leadChecks(value2.leadChecks, parsed, issues, researchObservationPrefix(task, assignment)) : void 0;
     return {
       protocol: typeof value2.materialHighCriticalDelta !== "boolean" ? {} : {
@@ -5887,7 +6084,8 @@ async function readSubmission(task, files, visibleArtifacts) {
           ...nextExperiment === "" ? {} : { nextExperiment },
           materialHighCriticalDelta: value2.materialHighCriticalDelta,
           observations: parsed,
-          ...parsedLeadChecks === void 0 ? {} : { leadChecks: parsedLeadChecks }
+          ...parsedLeadChecks === void 0 ? {} : { leadChecks: parsedLeadChecks },
+          ...verdict === void 0 ? {} : { steering: verdict }
         }
       },
       issues
@@ -6040,8 +6238,17 @@ async function readSubmission(task, files, visibleArtifacts) {
     const outcomes = [];
     values.forEach((raw, index) => {
       const label = `submission.outcomes[${index}]`;
-      const item = record(raw, label, ["reference", ...scoped ? ["observationIds"] : [], "behavior", "exploitability", "evidenceMethod", "evidence"], issues);
+      const item = record(raw, label, [
+        "reference",
+        ...scoped ? ["observationIds"] : [],
+        "behavior",
+        "exploitability",
+        "evidenceMethod",
+        "evidence",
+        ...task.computedSeverity === true ? ["severityFacts"] : []
+      ], issues);
       if (item === null) return;
+      const severityFacts = task.computedSeverity === true ? parseSeverityFacts(item.severityFacts, `${label}.severityFacts`, issues) : void 0;
       const reference2 = string(item.reference, `${label}.reference`, issues).toUpperCase();
       const observationIds = scoped ? strings(item.observationIds, `${label}.observationIds`, issues, false) : void 0;
       const behavior = enumeration(
@@ -6077,6 +6284,7 @@ async function readSubmission(task, files, visibleArtifacts) {
           exploitability,
           evidenceMethod,
           evidence,
+          ...severityFacts === void 0 || severityFacts === null ? {} : { severityFacts },
           ...researchQueries(item, label, issues)
         });
       }
@@ -6095,6 +6303,7 @@ async function readSubmission(task, files, visibleArtifacts) {
   const retainedReferences = strings(value?.retainedReferences, "submission.retainedReferences", issues);
   const expected = reportRetainedReferences(visibleArtifacts);
   exactSet(retainedReferences, expected, "report retained references", issues);
+  if (task.computedSeverity === true) issues.push(...reportSeverityIssues(files["finding-draft.md"] ?? "", verifiedOutcomes(visibleArtifacts)));
   if ((files["finding-draft.md"] ?? "").includes(FINAL_CUSTODY_MARKER)) {
     issues.push(`finding-draft.md must not contain the reserved line ${FINAL_CUSTODY_MARKER}; remove it`);
   }
@@ -6169,7 +6378,11 @@ function submitCheckContext(task, outputFiles, visibleArtifacts, searchRequireme
       ...task.modelPool === void 0 ? {} : { modelPool: task.modelPool },
       ...task.research === void 0 ? {} : { research: task.research },
       ...task.observationPrefix === void 0 ? {} : { observationPrefix: task.observationPrefix },
-      ...task.perspective === void 0 ? {} : { perspective: task.perspective }
+      ...task.perspective === void 0 ? {} : { perspective: task.perspective },
+      // The verifier's severityFacts and the reporter's Severity lines are checked in the container too.
+      ...task.computedSeverity === void 0 ? {} : { computedSeverity: task.computedSeverity },
+      // A steering task with an advisor must ask it before it hands off (steering-check.ts).
+      ...task.advisor === void 0 || !isSteeringTask(task) ? {} : { advisor: task.advisor }
     },
     outputFiles: [...outputFiles],
     visibleArtifacts: artifactKinds.has(task.promptKind) ? visibleArtifacts : [],
@@ -6291,7 +6504,7 @@ async function researchSourceIssues(task, files, observations2, source) {
   }
   return issues;
 }
-async function checkSubmissionFiles(context, files, source, search) {
+async function checkSubmissionFiles(context, files, source, search, advisorCalls) {
   const task = context.task;
   const issues = missingOutputIssues(task, files);
   for (const [path, content] of Object.entries(files)) {
@@ -6305,6 +6518,8 @@ async function checkSubmissionFiles(context, files, source, search) {
     issues.push(...await researchSourceIssues(task, files, research.observations, source));
   }
   if (search !== void 0) issues.push(...sessionSearchIssues(context, submission.protocol, search));
+  const advisorIssue = steeringAdvisorIssue(task, advisorCalls);
+  if (advisorIssue !== void 0) issues.push(advisorIssue);
   return issues;
 }
 export {

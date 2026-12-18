@@ -13,6 +13,14 @@ ARG FOUNDRY_VERSION=1.8.1
 ARG GH_VERSION=2.103.3
 ARG GH_SHA256_AMD64=4c806978ffce1cec70853302a56d70ac6da4f19bae7adca4e1a8ab00633dd91d
 ARG GH_SHA256_ARM64=ee32df2323c8847f5fac6cb6b4b69ca75828e9329a8f22f677021f7b3306ce63
+# Go and Rust for targets written in them (tests and proofs of concept); SHA-256 values as published.
+ARG GO_VERSION=1.27.4
+ARG GO_SHA256_AMD64=7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840
+ARG GO_SHA256_ARM64=3392582988a273a87ab5043ee1b2c9c17a2c3c00580bf9326c47a2e0aaaeac92
+ARG RUSTUP_VERSION=1.29.3
+ARG RUSTUP_SHA256_AMD64=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
+ARG RUSTUP_SHA256_ARM64=9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282
+ARG RUST_VERSION=1.100.0
 ARG TARGETARCH
 ENV DEBIAN_FRONTEND=noninteractive \
     PATH=/opt/harness/node_modules/.bin:$PATH \
@@ -31,7 +39,7 @@ RUN apt-get -o Acquire::Retries=3 update \
     && apt-get -o Acquire::Retries=3 update \
     && apt-get install -y --no-install-recommends \
       bash build-essential ca-certificates curl file git jq libudev-dev libusb-1.0-0-dev \
-      pkg-config procps python3 python3-pip python3-venv ripgrep sudo unzip util-linux vim-common \
+      pkg-config poppler-utils procps python3 python3-pip python3-venv ripgrep sudo unzip util-linux vim-common \
       wget zip zstd \
     && rm -rf /var/lib/apt/lists/*
 
@@ -63,6 +71,37 @@ RUN case "${TARGETARCH}" in \
     && install -m 0755 "${gh_base}/bin/gh" /usr/local/bin/gh \
     && rm -rf "${gh_base}" "${gh_base}.tar.gz" \
     && gh --version
+RUN case "${TARGETARCH}" in \
+      amd64) go_sha256="${GO_SHA256_AMD64}" ;; \
+      arm64) go_sha256="${GO_SHA256_ARM64}" ;; \
+      *) echo "unsupported Go architecture: ${TARGETARCH}" >&2; exit 2 ;; \
+    esac \
+    && go_archive="go${GO_VERSION}.linux-${TARGETARCH}.tar.gz" \
+    && curl -fsSLO "https://go.dev/dl/${go_archive}" \
+    && echo "${go_sha256}  ${go_archive}" | sha256sum --check - \
+    && tar -xzf "${go_archive}" -C /usr/local \
+    && rm "${go_archive}" \
+    && /usr/local/go/bin/go version
+# The agent owns the Rust toolchain folder, so a project's rust-toolchain file can add the version it pins.
+RUN case "${TARGETARCH}" in \
+      amd64) rust_triple=x86_64-unknown-linux-gnu; rustup_sha256="${RUSTUP_SHA256_AMD64}" ;; \
+      arm64) rust_triple=aarch64-unknown-linux-gnu; rustup_sha256="${RUSTUP_SHA256_ARM64}" ;; \
+      *) echo "unsupported Rust architecture: ${TARGETARCH}" >&2; exit 2 ;; \
+    esac \
+    && curl -fsSLo rustup-init "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/${rust_triple}/rustup-init" \
+    && echo "${rustup_sha256}  rustup-init" | sha256sum --check - \
+    && chmod 0755 rustup-init \
+    && RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo ./rustup-init -y --no-modify-path --profile minimal \
+      --default-toolchain "${RUST_VERSION}" \
+    && rm rustup-init \
+    && chown -R 10001:10001 /usr/local/rustup \
+    && RUSTUP_HOME=/usr/local/rustup /usr/local/cargo/bin/cargo --version
+# Commands get the image's environment. Go and Cargo keep their caches in the agent's home.
+ENV PATH=/usr/local/go/bin:/usr/local/cargo/bin:$PATH \
+    RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/workspace/home/.cargo \
+    GOPATH=/workspace/home/go \
+    GOCACHE=/workspace/home/.cache/go-build
 
 COPY container/harness/package.json container/harness/package-lock.json /opt/harness/
 COPY container/harness/patch-dsh-pi.mjs /opt/harness/
@@ -95,8 +134,10 @@ RUN useradd --uid 10001 --create-home --home-dir /workspace/home --shell /bin/ba
       node --input-type=module -e "await import('@deepseek-ai/dsh-mcp-client')"
 
 # Tools that follow XDG_DATA_HOME (for example Foundry's compiler cache) write to
-# the unprivileged agent home. Foundry installs the Solidity compiler a project needs.
-RUN install -d -m 0755 -o 10001 -g 10001 /workspace/home/.local/share
+# the unprivileged agent home. Foundry installs the Solidity compiler a project needs;
+# Go and Cargo keep their module, build and registry caches there too.
+RUN install -d -m 0755 -o 10001 -g 10001 /workspace/home/.local/share /workspace/home/.cargo /workspace/home/go \
+      /workspace/home/.cache
 
 COPY container/agent-runner.mjs /usr/local/bin/ack3-agent-runner
 COPY container/output-files.mjs /usr/local/bin/output-files.mjs
@@ -127,7 +168,17 @@ COPY container/install-codex-auth.sh /usr/local/bin/ack3-install-codex-auth
 COPY container/prepare-source.sh /usr/local/bin/ack3-prepare-source
 COPY container/prepare-workspace.mjs /usr/local/bin/ack3-prepare-workspace
 COPY container/install-os-packages.py /usr/local/bin/ack3-install-os-packages
+# ack3-read: text of PDF and Office documents for agents; source preparation also runs it once.
+COPY container/doc-text.py /usr/local/bin/ack3-read
 COPY container/reset-accepted.sh /usr/local/bin/ack3-reset-accepted
+# ack3-time-left: a research task's soft time budget (researchTimeBudgetMinutes).
+COPY container/time-left.mjs /usr/local/bin/ack3-time-left
+# ack3-advise: a task's advisor (Claude, a chat-completions model or Codex), served by the root runner (advisor.mjs).
+COPY container/advisor.mjs /usr/local/bin/advisor.mjs
+COPY container/advisor-query.mjs /usr/local/bin/ack3-advisor-query.mjs
+COPY container/ack3-advise.mjs /usr/local/bin/ack3-advise
+# ack3-coverage: the steering judge's list of code files and how many accepted research documents name each.
+COPY container/coverage-map.mjs /usr/local/bin/ack3-coverage
 COPY container/mount-tests.mjs /usr/local/bin/ack3-mount-tests
 COPY container/preflight.sh /usr/local/bin/ack3-preflight
 COPY container/preflight.mjs /usr/local/lib/ack3/preflight.mjs
@@ -139,7 +190,7 @@ RUN mkdir -p /opt/ack3 \
     && chmod 0440 /etc/sudoers.d/ack3-agent-packages \
     && printf '%s\n' '#!/bin/sh' 'exit 101' > /usr/sbin/policy-rc.d \
     && chmod 0755 /usr/sbin/policy-rc.d \
-    && { uname -m; node --version; npm --version; forge --version; cast --version; anvil --version; gh --version | head -n 1; xxd -v 2>&1; } \
+    && { uname -m; node --version; npm --version; forge --version; cast --version; anvil --version; gh --version | head -n 1; go version; CARGO_HOME=/usr/local/cargo cargo --version; rustc --version; xxd -v 2>&1; } \
       > /opt/ack3/TOOL_VERSIONS \
     && sha256sum \
       /opt/harness/package-lock.json \
@@ -175,6 +226,12 @@ RUN mkdir -p /opt/ack3 \
       /usr/local/bin/ack3-prepare-source \
       /usr/local/bin/ack3-prepare-workspace \
       /usr/local/bin/ack3-install-os-packages \
+      /usr/local/bin/ack3-read \
+      /usr/local/bin/ack3-time-left \
+      /usr/local/bin/advisor.mjs \
+      /usr/local/bin/ack3-advisor-query.mjs \
+      /usr/local/bin/ack3-advise \
+      /usr/local/bin/ack3-coverage \
       /usr/local/lib/ack3/preflight.mjs \
     | sha256sum | cut -d' ' -f1 > /opt/ack3/BUILD_FINGERPRINT \
     && grep -Eq '^[0-9a-f]{64}$' /opt/ack3/BUILD_FINGERPRINT

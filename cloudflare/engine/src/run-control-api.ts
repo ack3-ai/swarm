@@ -1,6 +1,6 @@
 import type { RunControlDeliveryMarker } from './run-control-delivery.js'
 import { sha256 } from './canonical.js'
-import type { CloudflareRunStore } from './cloudflare-storage.js'
+import { StateTooLargeError, type CloudflareRunStore } from './cloudflare-storage.js'
 import { ExecutionAuthorityStore } from './execution-authority.js'
 import { RunCommandJournal } from './run-command-journal.js'
 import { parseRunCommand, RunCommandConflict, RunCommandRejected } from './run-commands.js'
@@ -24,8 +24,9 @@ export async function runControlResponse(request: Request, store: CloudflareRunS
         schemaVersion: 1, kind: 'fork', experimentId, auditId, commandId: command.id,
         commandDigest, expectedRevision: command.expectedRevision, source: command.source,
       }), source => {
-        if (source.experimentId !== experimentId
-          || (source.executionAuthority === undefined ? source.runId : source.rootRunId) !== auditId) throw new RunCommandRejected('fork-source-not-found', 'audit not found')
+        if ((source.executionAuthority === undefined ? source.runId : source.rootRunId) !== auditId) throw new RunCommandRejected('fork-source-not-found', 'audit not found')
+        if (source.experimentId !== experimentId) throw new RunCommandRejected('fork-source-not-found',
+          `audit ${auditId} belongs to experiment ${source.experimentId}, not ${experimentId}; set ACK3_EXPERIMENT_ID to it`)
         if (!['completed', 'failed', 'stopped'].includes(source.status)) {
           throw new RunCommandRejected('fork-source-lifecycle', 'fork requires a completed or retired failed or stopped source')
         }
@@ -36,18 +37,24 @@ export async function runControlResponse(request: Request, store: CloudflareRunS
     if (authority === null) {
       return Response.json({ error: 'audit has no control-system execution authority' }, { status: 409 })
     }
-    const state = await store.getStateIfPresent(authority.executionId)
-    if (state === null) return Response.json({ error: 'audit state is not materialized yet' }, { status: 409 })
-    if (state.rootRunId !== auditId || state.experimentId !== experimentId) return Response.json({ error: 'audit not found' }, { status: 404 })
+    // Commands read the state without its checkpoints: nothing here uses them, and a long audit's
+    // checkpoints are most of its size.
+    const summary = await store.getStateSummaryIfPresent(authority.executionId)
+    if (summary === null) return Response.json({ error: 'audit state is not materialized yet' }, { status: 409 })
+    const state = summary.state
+    if (state.rootRunId !== auditId) return Response.json({ error: 'audit not found' }, { status: 404 })
+    if (state.experimentId !== experimentId) return Response.json({ error: `audit ${auditId} belongs to experiment `
+      + `${state.experimentId}, not ${experimentId}; set ACK3_EXPERIMENT_ID to it`, code: 'experiment-mismatch' }, { status: 404 })
     if (request.method === 'GET') {
       if (commandId !== undefined) {
         const operation = await journal.get(commandId)
         return operation === null ? Response.json({ error: 'command not found' }, { status: 404 }) : Response.json(operation)
       }
       return Response.json({ auditId, executionId: state.runId, revision: await journal.revision(),
-        stateReference: { runId: state.runId, state: { generation: state.stateGeneration, digest: await sha256(state) } },
+        stateReference: { runId: state.runId, state: { generation: state.stateGeneration, digest: summary.digest } },
         settledRevision: state.controls?.revision ?? 0, lastOutcome: state.controls?.lastReceipt.outcome ?? null, pauses: state.controls?.pauses ?? [],
-        inFlight: state.inFlightAgentAttempts?.length ?? 0, status: state.status, blockedTasks: blockedTasks(state) })
+        inFlight: state.inFlightAgentAttempts?.length ?? 0, status: state.status, blockedTasks: blockedTasks(state),
+        runtimeRelease: state.runtimeRelease ?? null })
     }
     if (command === undefined) return Response.json({ error: 'method not allowed' }, { status: 405 })
     const existing = await journal.get(command.id)
@@ -76,6 +83,8 @@ export async function runControlResponse(request: Request, store: CloudflareRunS
   } catch (error) {
     if (error instanceof TypeError || error instanceof SyntaxError) return Response.json({ error: error.message }, { status: 400 })
     if (error instanceof RunCommandConflict) return Response.json({ error: error.message, code: error.code }, { status: 409 })
+    if (error instanceof StateTooLargeError) return Response.json({ error: error.message, code: error.code,
+      stateBytes: error.bytes, limitBytes: error.limit }, { status: 413 })
     if (error instanceof RunCommandRejected) return Response.json({ error: error.message, code: error.code }, {
       status: error.code === 'fork-source-not-found' ? 404 : error.code === 'fork-source-lifecycle' ? 409
         : error.code === 'scope-unavailable' ? 400 : 422,

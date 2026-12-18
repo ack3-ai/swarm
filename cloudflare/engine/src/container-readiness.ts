@@ -7,6 +7,14 @@ const checks = [
   ['dsh-mcp-profile', `(cd /opt/dsh-home/profiles/native-worker && ${agentUser} node --input-type=module -e "await import('@deepseek-ai/dsh-mcp-client')")`],
   ['codex', '/opt/harness/node_modules/.bin/codex --version'],
   ['forge', '/usr/local/bin/forge --version'],
+  // Go and Rust run for the agent user, with the image's toolchain and cache paths.
+  ['go-rust', `${agentUser} sh -c 'go version && cargo --version'`],
+  // The agent user can run ack3-time-left; with no budget file it says so and exits 0.
+  ['time-left', `${agentUser} ack3-time-left`],
+  // The agent user can run ack3-advise; --help prints its usage and exits 0.
+  ['advisor', `${agentUser} ack3-advise --help`],
+  // The agent user can run ack3-coverage (the steering judge's file list); --help prints its usage and exits 0.
+  ['coverage', `${agentUser} ack3-coverage --help`],
   ['container-build-fingerprint', "test -s /opt/ack3/BUILD_FINGERPRINT && cat /opt/ack3/BUILD_FINGERPRINT"],
   // Commands receive the image's environment, not only PATH.
   ['command-environment', 'test "$XDG_DATA_HOME" = /workspace/home/.local/share && command -v codex'],

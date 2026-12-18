@@ -10,6 +10,9 @@ import {
   containerCapacity,
   parseDiskUsage,
   parseMemoryEvents,
+  resolveContainerSize,
+  resourcesNote,
+  workspaceLimitNotes,
 } from '../src/container-resource-diagnostics.js'
 import { AgentAttemptFailure, PermanentRunFailure } from '../src/run-errors.js'
 
@@ -32,8 +35,26 @@ describe('container resource diagnostics', () => {
     const wrangler = await readFile(new URL('../wrangler.jsonc', import.meta.url), 'utf8')
     expect(JSON.parse(wrangler).containers[0].instance_type).toBeUndefined()
     const sandbox = await readFile(new URL('../src/agent-sandbox.ts', import.meta.url), 'utf8')
-    expect(sandbox).toContain(
-      'instance: { vcpu: containerCapacity.vcpu, memoryMib: containerCapacity.memoryMiB, diskMb: containerCapacity.diskMB }')
+    expect(sandbox).toContain('const size = settings.instance ?? containerCapacity')
+    expect(sandbox).toContain('instance: { vcpu: size.vcpu, memoryMib: size.memoryMiB, diskMb: size.diskMB }')
+  })
+
+  it('resolves an audit container size within the documented limits', () => {
+    expect(resolveContainerSize({ memoryMiB: 4_096 })).toEqual({ vcpu: 1, memoryMiB: 4_096, diskMB: 6_000 })
+    // Below 3 GiB the vCPU drops so that each vCPU keeps 3 GiB.
+    expect(resolveContainerSize({ memoryMiB: 2_048 })).toEqual({ vcpu: 0.5, memoryMiB: 2_048, diskMB: 6_000 })
+    expect(resolveContainerSize({ memoryMiB: 12_288, vcpu: 4, diskMB: 20_000 })).toEqual({ vcpu: 4, memoryMiB: 12_288, diskMB: 20_000 })
+    expect(() => resolveContainerSize({ memoryMiB: 2_048, vcpu: 1 })).toThrow('at least 3072 MiB of memory per vCPU')
+    expect(() => resolveContainerSize({ memoryMiB: 16_384 })).toThrow('memoryMiB must be a multiple of 256 from 1024 to 12288')
+    expect(() => resolveContainerSize({ memoryMiB: 4_000 })).toThrow('multiple of 256')
+    expect(() => resolveContainerSize({ memoryMiB: 4_096, diskMB: 30_000 })).toThrow('diskMB')
+  })
+
+  it('states the real size in the workspace note', () => {
+    expect(workspaceLimitNotes(undefined)[0]).toBe(resourcesNote())
+    expect(resourcesNote()).toContain('Resources: 1 CPU and 8 GB of memory. Disk: 6 GB in total')
+    expect(workspaceLimitNotes(undefined, { vcpu: 0.5, memoryMiB: 2_048, diskMB: 6_000 })[0])
+      .toContain('Resources: 0.5 CPU and 2 GB of memory. Disk: 6 GB in total')
   })
 
   it('parses cgroup and disk snapshots', async () => {

@@ -1,4 +1,5 @@
 import { validNativeSearchEvidence } from './agent-execution-receipt.js'
+import { isSteeringTask } from './steering-check.js'
 import type { AgentResult, ExperimentDefinition, ProtocolMetadata, RejectedAttempt, StageKind, TaskDefinition } from './contracts.js'
 
 export const DEFAULT_FORCE_SEARCH_STAGES: readonly StageKind[] = ['discovery', 'coverage', 'negative-review']
@@ -12,10 +13,18 @@ export function mandatorySearchRequirement(
   // Recon always needs one successful search, whatever forceSearch says.
   if (task.promptKind === 'recon' && task.providerClass !== 'deterministic') return 'recon'
   if (definition.forceSearch?.enabled !== true || task.providerClass === 'deterministic') return undefined
+  // The steering task judges accepted research and writes leads; it has no lead of its own to search for.
+  if (isSteeringTask(task)) return undefined
   // Preserve the contract of already-sealed releases, without changing their digests.
   if (definition.forceSearchStages === undefined) return 'dismissals'
   const stage = stageKind ?? definition.stages.find(s => s.waves.some(w => w.tasks.some(t => t.id === task.id)))?.kind
   if (stage === undefined || !definition.forceSearchStages.includes(stage)) return undefined
+  // forceSearchWaves: later discovery waves search only when they need an outside fact.
+  if (stage === 'discovery' && definition.forceSearchWaves !== undefined) {
+    const waveIndex = definition.stages.find(value => value.kind === 'discovery')?.waves
+      .findIndex(wave => wave.tasks.some(value => value.id === task.id))
+    if (waveIndex !== undefined && waveIndex >= definition.forceSearchWaves) return undefined
+  }
   switch (task.promptKind) {
     case 'research':
     case 'coverage-challenge': return 'leads'

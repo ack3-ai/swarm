@@ -3,7 +3,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { compileExperimentConfig as compile } from '../src/config-compiler.js'
-import { AUDIT_SCOPE_MAX_BYTES, DEFAULT_SCOPE_REMINDER, DEFAULT_SCOPE_RULES, INSTRUCTION_KEYS, RESEARCH_DELTA_INSTRUCTION_KEYS } from '../src/methods/system-prompts.js'
+import {
+  AUDIT_SCOPE_MAX_BYTES, DEFAULT_SCOPE_REMINDER, DEFAULT_SCOPE_RULES, INSTRUCTION_KEYS, RESEARCH_DELTA_INSTRUCTION_KEYS, SEARCH_FOLLOW_UP_INSTRUCTION_KEYS, REPORT_SEVERITY_INSTRUCTION_KEYS, HANDOFF_PREFILLED_INSTRUCTION_KEYS,
+} from '../src/methods/system-prompts.js'
 import { assertAmendmentFrontier } from '../src/manifest-amendment.js'
 import { auditScopeHeader, auditScopePath, renderTaskPrompt } from '../src/prompts.js'
 import { SandboxAgentProvider } from '../src/sandbox-provider.js'
@@ -28,7 +30,7 @@ describe('audit scope file', () => {
   it('leaves a release without a scope file unchanged', () => {
     const definition = compileExperimentConfig(document).definition
     expect(definition.policy).not.toHaveProperty('scope')
-    expect(Object.keys(definition.prompts).toSorted()).toEqual([...INSTRUCTION_KEYS, ...RESEARCH_DELTA_INSTRUCTION_KEYS].toSorted())
+    expect(Object.keys(definition.prompts).toSorted()).toEqual([...INSTRUCTION_KEYS, ...RESEARCH_DELTA_INSTRUCTION_KEYS, ...SEARCH_FOLLOW_UP_INSTRUCTION_KEYS, ...REPORT_SEVERITY_INSTRUCTION_KEYS, ...HANDOFF_PREFILLED_INSTRUCTION_KEYS].toSorted())
     for (const { task, stageKind } of tasks(definition)) {
       expect(renderTaskPrompt({ definition, task, stageKind, visibleArtifacts: [], deadline })).not.toContain('Audit scope:')
     }

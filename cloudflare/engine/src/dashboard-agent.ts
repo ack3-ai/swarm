@@ -14,6 +14,8 @@ import { compareText } from './text-order.js'
 const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value)
 const digestPattern = /^[a-f0-9]{64}$/
 const maxChunks = 2048
+/** Log parts per dashboard read. They are read in parallel: a long log loads in a few requests. */
+export const agentLogPartsPerRead = 32
 export interface AgentLogEvent { at: string | null; stream: 'stdout' | 'stderr'; text: string }
 
 async function privateObject(bucket: Pick<R2Bucket, 'get'>, key: string, runId: string, requestDigest: string, maxSize: number) {
@@ -165,7 +167,13 @@ export async function readDashboardAgent(input: {
       throw new Error('invalid agent log index')
     }
     const count = Number(index?.chunkCount ?? 0)
-    const first = count > 0 ? await privateObject(bucket, `${prefix}chunk-000000.json`, chosen.source.runId, chosen.requestDigest, 64 * 1024) : null
+    if (input.offset > count) throw new Error('log cursor exceeds the recorded stream')
+    const end = Math.min(count, input.offset + agentLogPartsPerRead)
+    // The first part (for the session ID) and this page's parts, read in parallel.
+    const positions = [...new Set([...(count > 0 ? [0] : []), ...Array.from({ length: end - input.offset }, (_, i) => input.offset + i)])]
+    const parts = new Map(await Promise.all(positions.map(async position => [position, await privateObject(bucket,
+      `${prefix}chunk-${String(position).padStart(6, '0')}.json`, chosen.source.runId, chosen.requestDigest, 64 * 1024)] as const)))
+    const first = count > 0 ? parts.get(0) ?? null : null
     if (count > 0 && (!first || first.value.schemaVersion !== 1 || !Array.isArray(first.value.events))) throw new Error('agent log chunk is unavailable')
     // Only native session-start events count, never IDs embedded in tool output.
     const firstEvents = Array.isArray(first?.value.events) ? first.value.events : []
@@ -186,10 +194,8 @@ export async function readDashboardAgent(input: {
       else { base.context.sessionId = id; base.context.sessionSource = 'native-log' }
       base.context.mismatch ||= !!(base.context.requestedSessionId && base.context.requestedSessionId !== id)
     } else if (ids.size > 1 && base.context) base.context.mismatch = true
-    if (input.offset > count) throw new Error('log cursor exceeds the recorded stream')
-    const end = Math.min(count, input.offset + 8)
     for (let i = input.offset; i < end; i++) {
-      const chunk = i === 0 ? first : await privateObject(bucket, `${prefix}chunk-${String(i).padStart(6, '0')}.json`, chosen.source.runId, chosen.requestDigest, 64 * 1024)
+      const chunk = parts.get(i)
       if (!chunk || chunk.value.schemaVersion !== 1 || !Array.isArray(chunk.value.events)) throw new Error('agent log chunk is unavailable')
       for (const event of chunk.value.events) {
         if (!record(event) || !['stdout', 'stderr'].includes(String(event.stream)) || typeof event.text !== 'string'

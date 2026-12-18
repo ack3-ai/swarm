@@ -103,3 +103,10 @@ a stage, a checkpoint or its frontier. The child keeps the accepted prefix, the
 original clocks and the recorded usage; the parent is unchanged. Usage
 interrupted without a receipt is recorded as unknown.
 See [run controls](audit-controls.md).
+
+Each checkpoint body is stored once in R2 by its digest. A saved run state names
+its checkpoints by digest instead of repeating their bodies; its key and digest
+still cover the full state, which a read rebuilds and verifies. Checkpoints were
+most of a long audit's state (30 of 36.8 MB on one run), so states stay small, and
+control commands read a state without rebuilding its checkpoints at all. States
+saved before this change, with their checkpoints inside, load as before.

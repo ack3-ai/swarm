@@ -13,7 +13,10 @@ import { sha256 } from './canonical.js'
 import { verificationAssignments } from './protocol-transforms.js'
 import { requiresSubmission, SUBMISSION_PATH } from './submission.js'
 import { OUTPUT_FILE_MAX_BYTES, SUBMISSION_MAX_BYTES } from './output-limits.js'
-import { researchEvidencePaths, researchIndexPath, researchPredecessor } from './accepted-mounts.js'
+import { researchEvidencePaths, researchIndexPath, researchIndexShortPath, researchPredecessor, SEARCH_LOG_PATH } from './accepted-mounts.js'
+import { assignmentInstruction, isSteeringTask, steeringPrompt, steeringSynthesisInstruction } from './steering.js'
+import { poolPromptView } from './pool-prompts.js'
+import { lensInstruction } from './lenses.js'
 import { isDiscoveryFrontierArtifact, RECON_FILE_MAX_BYTES, RECON_SEARCH_QUESTION, RECON_SUBMISSION_SHAPE, reconDiscoveryNote, reconPrompt, reconSearchInstruction } from './recon.js'
 
 /** Shown to research tasks with submitCheck: what ack3-submit checks against the source. */
@@ -28,6 +31,10 @@ function fill(template: string, values: Readonly<Record<string, string>>): strin
 function researchPrompt(definition: ExperimentDefinition, task: TaskDefinition, artifacts: readonly ArtifactRecord[]): string {
   const assignment = task.research
   if (assignment === undefined) throw new TypeError(`research task ${task.id} has no assignment`)
+  // The steering pool's task judges the wave and writes the leads instead of researching (steering.ts).
+  if (isSteeringTask(task)) {
+    return steeringPrompt(definition, task, artifacts, { researchIndex: researchIndexPath, researchIndexShort: researchIndexShortPath })
+  }
   const predecessor = researchPredecessor(definition, task, artifacts)
   const paths = predecessor === undefined ? undefined : researchEvidencePaths(predecessor)
   const peer = paths === undefined ? ''
@@ -36,6 +43,9 @@ function researchPrompt(definition: ExperimentDefinition, task: TaskDefinition, 
     ? `\n${definition.prompts.researchLeadChecks}` : ''
   // Sealed only with keepPocs, so other releases render exactly as before.
   const pocInstruction = definition.prompts.pocCapture === undefined ? '' : `\n\n${definition.prompts.pocCapture}`
+  // Sealed only with researchTimeBudgetMinutes, so other releases render exactly as before.
+  const timeInstruction = definition.researchTimeBudgetMinutes === undefined || definition.prompts.timeBudget === undefined ? ''
+    : `\n\n${fill(definition.prompts.timeBudget, { MINUTES: String(definition.researchTimeBudgetMinutes) })}`
   return `Task name: research-${assignment.researcher}
 Wave: ${assignment.wave}
 Role: security-researcher
@@ -46,7 +56,7 @@ Lane scratch path: ${assignment.laneScratchPath}
 
 Objective: ${definition.policy.outcome}
 Protocol: /control/researcher-protocol.md
-Target: /workspace/source${leadInstruction}${reconDiscoveryNote(definition)}${pocInstruction}`
+Target: /workspace/source${leadInstruction}${reconDiscoveryNote(definition)}${assignmentInstruction(definition, task, artifacts)}${pocInstruction}${timeInstruction}`
 }
 
 function coveragePrompt(definition: ExperimentDefinition, task: TaskDefinition, deadline: string): string {
@@ -65,7 +75,8 @@ ${definition.prompts.assignmentPreamble}
 Objective: ${definition.policy.outcome}
 
 ${fill(definition.prompts.coverageInstructions, { SOURCE_DIRECTORY: sourceDirectory, OUTPUT_FILE: outputFile,
-    PERSPECTIVE: task.objective, OBSERVATION_PREFIX: task.observationPrefix, DEADLINE: deadline })}`
+    PERSPECTIVE: task.objective, OBSERVATION_PREFIX: task.observationPrefix, DEADLINE: deadline })}${
+  task.visibility !== 'none' && definition.prompts.coverageGapHunter !== undefined ? `\n\n${definition.prompts.coverageGapHunter}` : ''}`
 }
 
 function negativeReviewPrompt(definition: ExperimentDefinition, task: TaskDefinition, deadline: string): string {
@@ -88,10 +99,20 @@ ${definition.prompts.assignmentPreamble}
 Objective: ${definition.policy.outcome}
 
 ${fill(definition.prompts.negativeReviewInstructions, { INPUT_FILE: inputFile, SOURCE_DIRECTORY: sourceDirectory,
-    OUTPUT_FILE: outputFile, DEADLINE: deadline })}${viewInstruction}`
+    OUTPUT_FILE: outputFile, DEADLINE: deadline })}${viewInstruction}${negativeReviewBudget(definition)}`
 }
 
-function synthesisPrompt(definition: ExperimentDefinition): string {
+/** Sealed only with negativeReviewTimeBudgetMinutes, so other releases render exactly as before. */
+function negativeReviewBudget(definition: ExperimentDefinition): string {
+  const minutes = definition.negativeReviewTimeBudgetMinutes
+  if (minutes === undefined) return ''
+  return `\n\nTime budget: about ${minutes} minutes for this review. Run \`ack3-time-left\` to see what is left. Review the `
+    + 'items with the strongest evidence for a wrong refutation first. When it says to wrap up, review nothing new: give '
+    + 'every item you did not review the decision "uphold" with a rationale that starts with "Not reviewed (time budget):", '
+    + 'then finish the hand-off and submit.'
+}
+
+function synthesisPrompt(definition: ExperimentDefinition, artifacts: readonly ArtifactRecord[]): string {
   const leadInstruction = definition.stages.some(stage => stage.kind === 'discovery'
     && stage.waves.some(wave => wave.tasks.some(task => task.output.schema === 'ack3.research-delta.policy-v3')))
     ? `\n\n${definition.prompts.synthesisLeadChecks}` : ''
@@ -100,10 +121,10 @@ Role: ${definition.prompts.securityResearcherRole}
 
 Objective: ${definition.policy.outcome}
 
-${definition.prompts.synthesisInstructions}${leadInstruction}`
+${definition.prompts.synthesisInstructions}${leadInstruction}${steeringSynthesisInstruction(definition, artifacts)}`
 }
 
-function verificationPrompt(definition: ExperimentDefinition, visibleArtifacts: readonly ArtifactRecord[]): string {
+function verificationPrompt(definition: ExperimentDefinition, task: TaskDefinition, visibleArtifacts: readonly ArtifactRecord[]): string {
   return `Task name: verifier
 Role: ${definition.prompts.verifierRole}
 
@@ -113,7 +134,33 @@ ${definition.prompts.verificationInstructions}
 
 Frozen verification assignments (reference and eligible observation IDs):
 ${JSON.stringify(verificationAssignments(visibleArtifacts))}
-${definition.prompts.verificationAssignments}${definition.prompts.pocReview === undefined ? '' : `\n\n${definition.prompts.pocReview}`}`
+${definition.prompts.verificationAssignments}${definition.prompts.pocReview === undefined ? '' : `\n\n${definition.prompts.pocReview}`}${
+  task.computedSeverity === true && definition.prompts.severityFacts !== undefined ? `\n\n${definition.prompts.severityFacts}` : ''}${
+  verificationDepth(definition)}`
+}
+
+/** Sealed only with verificationTopReferences or verificationTimeBudgetMinutes, so other releases render exactly as before. */
+export function verificationDepth(definition: ExperimentDefinition): string {
+  const top = definition.verificationTopReferences
+  const minutes = definition.verificationTimeBudgetMinutes
+  const parts: string[] = []
+  if (top !== undefined && definition.prompts.verificationDepth !== undefined) {
+    parts.push(fill(definition.prompts.verificationDepth, { TOP: String(top) }))
+  } else if (top !== undefined) {
+    // Releases sealed before verificationDepth keep this exact text.
+    parts.push(`Depth before breadth: rank the assigned references by likely severity, then by how directly one test could `
+      + `settle them. Give the top ${top} a real test each before you look at the rest: build the target (reuse a build `
+      + 'that is already in the workspace), exercise the path the claim describes, with its input or tampering, and record '
+      + 'fresh-execution with the command and its result. One test that settles a strong reference is worth more than '
+      + 'a source reading of many. Check the other references after that, by reading the source if time is short.')
+  }
+  if (minutes !== undefined) {
+    parts.push(`Time budget: about ${minutes} minutes for verification. Run \`ack3-time-left\` to see what is left. When it `
+      + 'says to wrap up, start no new test: record every reference you have not checked with evidenceMethod '
+      + '"not-attempted", behavior and exploitability "unresolved", and evidence that starts with "Not checked (time '
+      + 'budget):", then finish verification.md and submit.')
+  }
+  return parts.map(part => `\n\n${part}`).join('')
 }
 
 function reportingPrompt(definition: ExperimentDefinition, task: TaskDefinition, artifacts: readonly ArtifactRecord[]): string {
@@ -124,13 +171,26 @@ Role: ${definition.prompts.securityResearcherRole}
 
 Objective: ${definition.policy.outcome}
 
-${definition.prompts.reportingInstructions}${assignments}`
+${definition.prompts.reportingInstructions}${reportSeverity(definition, task, '\n')}${assignments}`
 }
 
-function submissionInstruction(definition: ExperimentDefinition, task: TaskDefinition, searchRequired = false): string {
+/** Sealed only in releases compiled after it was added, so older releases render exactly as before.
+ * With computedSeverity the reporter uses the computed table instead of choosing. */
+function reportSeverity(definition: ExperimentDefinition, task: TaskDefinition, separator: string): string {
+  const text = task.computedSeverity === true ? definition.prompts.computedSeverityReport : definition.prompts.reportSeverity
+  return text === undefined ? '' : `${separator}${text}`
+}
+
+// These stages start with a hand-off file that already lists every expected entry (submissionTemplate).
+const PREFILLED_HANDOFF_KINDS: readonly TaskDefinition['promptKind'][] = ['synthesis', 'negative-review', 'verification', 'reporting']
+
+function submissionInstruction(definition: ExperimentDefinition, task: TaskDefinition, searchRequired = false, firstPrompt = false): string {
   const text = definition.prompts
   if (!requiresSubmission(task)) return ''
+  const steering = isSteeringTask(task)
   const shape = task.promptKind === 'recon' ? RECON_SUBMISSION_SHAPE
+    : steering ? `{"complete":true,"materialHighCriticalDelta":false,"observations":[],${task.output.schema === 'ack3.research-delta.policy-v3'
+      ? '"leadChecks":[],' : ''}"steering":{"newObservations":0,"repeats":0,"assignments":[{"pool":"...","lane":1,"kind":"gap","brief":"..."}],"covered":["..."]}}`
     : task.promptKind === 'research'
     ? task.output.schema === 'ack3.research-delta.policy-v3'
       ? '{"complete":true,"materialHighCriticalDelta":false,"observations":[{"id":"A1","statement":"...","conditions":[],"consequence":"...","evidence":["..."]}],"leadChecks":[{"observationId":"A1","claimConditions":["..."],"examinedConditions":[],"remainingUntestedConditions":["..."],"evidenceMethod":"not-attempted","conclusion":"unresolved","evidence":"..."}],"nextExperiment":"..."}'
@@ -144,7 +204,9 @@ function submissionInstruction(definition: ExperimentDefinition, task: TaskDefin
             ? '{"complete":true,"decisions":[{"observationId":"...","reviewedPrimaryDisposition":"candidate","reviewedPrimaryReference":"C-1","action":"uphold","finalDisposition":"candidate","finalReference":"C-1","rationale":"..."}]}'
             : '{"complete":true,"decisions":[{"observationId":"...","action":"uphold","finalDisposition":"candidate","finalReference":"C-1","rationale":"..."}]}'
           : task.promptKind === 'verification'
-            ? '{"complete":true,"outcomes":[{"reference":"...","behavior":"reproduced","exploitability":"supported","evidenceMethod":"fresh-execution","evidence":"..."}]}'
+            ? task.computedSeverity === true
+              ? '{"complete":true,"outcomes":[{"reference":"...","behavior":"reproduced","exploitability":"supported","evidenceMethod":"fresh-execution","evidence":"...","severityFacts":{"inBaseVersion":"no","reachableInDeployment":"yes","whoCanTrigger":"anyone","documentedAsIntended":"no","impact":"stolen-funds","loss":"moderate","conditions":"realistic","adminRecoverable":"no","evidence":"..."}}]}'
+              : '{"complete":true,"outcomes":[{"reference":"...","behavior":"reproduced","exploitability":"supported","evidenceMethod":"fresh-execution","evidence":"..."}]}'
             : '{"complete":true,"retainedReferences":["..."]}'
   const scopedShape = task.output.schema === 'ack3.verification.policy-v4'
     ? shape.replace('"reference":"..."', '"reference":"...","observationIds":["OBS-..."]')
@@ -162,18 +224,24 @@ function submissionInstruction(definition: ExperimentDefinition, task: TaskDefin
     : task.promptKind === 'reporting' ? `\n${text.reportingEvidenceMethod}` : ''
   const reportSectionsInstruction = task.output.schema === 'ack3.finding.policy-v4' ? `\n${text.reportSections}` : ''
   const leadChecksV3 = task.output.schema === 'ack3.research-delta.policy-v3'
-  const nextExperimentInstruction = task.promptKind === 'research'
+  // The steering task's own steps say what its hand-off holds (steering.ts).
+  const nextExperimentInstruction = task.promptKind === 'research' && !steering
     ? `\n${leadChecksV3 ? `${text.researchLeadCheckRules} ` : ''}${text.nextExperiment}`
     : ''
-  const leadReconciliationInstruction = task.promptKind === 'research' && leadChecksV3
+  const leadReconciliationInstruction = task.promptKind === 'research' && leadChecksV3 && !steering
     ? `\n${text.leadReconciliation}` : ''
   // Sealed only in releases compiled after it was added, so older releases render exactly as before.
-  const researchDeltaInstruction = task.promptKind === 'research' && text.researchDelta !== undefined
-    ? `\n${text.researchDelta}` : ''
+  const researchDeltaInstruction = task.promptKind !== 'research' || steering ? ''
+    : definition.saturationCounts === 'any-severity' ? `\n${RESEARCH_DELTA_ANY_SEVERITY}`
+      : text.researchDelta !== undefined ? `\n${text.researchDelta}` : ''
+  // Only a fresh first prompt: a repair starts from the agent's own earlier output, not the template.
+  // Releases sealed before handoffPrefilled existed render exactly as before.
+  const prefilledInstruction = firstPrompt && text.handoffPrefilled !== undefined && PREFILLED_HANDOFF_KINDS.includes(task.promptKind)
+    ? `\n${fill(text.handoffPrefilled, { SUBMISSION_FILE: `/workspace/results/${SUBMISSION_PATH}` })}` : ''
   return `
 
 ${fill(text.handoffIntro, { SUBMISSION_FILE: `/workspace/results/${SUBMISSION_PATH}` })}
-${searchShape}${researchDeltaInstruction}${queryInstruction}${referenceInstruction}${evidenceMethodInstruction}${reportSectionsInstruction}${leadReconciliationInstruction}${nextExperimentInstruction}
+${searchShape}${prefilledInstruction}${researchDeltaInstruction}${queryInstruction}${referenceInstruction}${evidenceMethodInstruction}${reportSectionsInstruction}${leadReconciliationInstruction}${nextExperimentInstruction}
 ${text.handoffClosing}
 Output limits (UTF-8 bytes): each file at most ${task.promptKind === 'recon' ? RECON_FILE_MAX_BYTES : OUTPUT_FILE_MAX_BYTES}; ${SUBMISSION_PATH} at most ${SUBMISSION_MAX_BYTES}. Keep reasoning concise without dropping required observations, evidence, or dissent.${task.promptKind === 'synthesis' ? '\nCover every input observation exactly once. Allowed dispositions: candidate, refuted, unresolved. Every candidate or unresolved reference must appear in retainedReferences; refuted observations use reference none. Keep detailed evidence in the ledger and concise rationales in the structured submission.' : ''}`
 }
@@ -182,7 +250,7 @@ function nativeSearchInstruction(definition: ExperimentDefinition, tool: string)
   return fill(definition.prompts.searchQuestion, { TOOL: tool })
 }
 
-function needsSearchInvestigation(diagnostics: readonly string[]): boolean {
+export function needsSearchInvestigation(diagnostics: readonly string[]): boolean {
   return diagnostics.some(value => /\bresearchQueries\b|missing native search evidence|native search citation mismatch/.test(value))
 }
 
@@ -191,6 +259,20 @@ export function auditScopeHeader(definition: ExperimentDefinition, rules = true)
   return `Audit scope (also saved at ${auditScopePath}):\n${definition.policy.scope}\nEnd of audit scope.${rules ? `\n\n${definition.prompts.scopeRules}` : ''}`
 }
 export const auditScopePath = '/control/audit-scope.md'
+
+/** saturationCounts 'any-severity': the same hand-off field, counting new root causes of every severity. */
+export const RESEARCH_DELTA_ANY_SEVERITY = 'Set materialHighCriticalDelta to true when your observations include a new root cause of any '
+  + 'severity, Low and Info included, that no accepted research already covers; otherwise set it to false. It decides '
+  + 'whether discovery runs more waves, so a repeat, a variant of an accepted finding or a refuted lead does not count.'
+
+/** Sealed only with searchLimits, so other releases render exactly as before. */
+function searchBudget(definition: ExperimentDefinition): string {
+  const limits = definition.searchLimits
+  if (limits === undefined) return ''
+  const fetches = limits.fetches === undefined ? '' : ` and ${limits.fetches} page ${limits.fetches === 1 ? 'fetch' : 'fetches'}`
+  return `\nSearch budget: use at most ${limits.searches} web ${limits.searches === 1 ? 'search' : 'searches'}${fetches} in this task.`
+    + ` Read ${SEARCH_LOG_PATH} first when it exists: it lists the searches accepted tasks already made and what they found. Do not repeat them.`
+}
 
 export function renderTaskPrompt(input: {
   definition: ExperimentDefinition
@@ -201,29 +283,38 @@ export function renderTaskPrompt(input: {
   diagnostics?: readonly string[]
   formatRepairOnly?: boolean
 }): string {
-  const { definition, task, deadline } = input
+  // A pool's own prompt texts replace the main ones for its tasks; without them the release renders as before.
+  const { definition, task } = poolPromptView(input.definition, input.task, input.stageKind)
+  const { deadline } = input
   const nativeSearchTool = task.providerClass === 'additive' ? 'mcp__exa__web_search_exa' : 'web_search_exa'
   const requirement = mandatorySearchRequirement(definition, task, input.stageKind)
   const text = definition.prompts
   const trigger = requirement === 'leads' ? text.searchTriggerLeads
     : requirement === 'narrowing' ? text.searchTriggerNarrowing
       : text.searchTriggerDismissal
-  const search = task.providerClass === 'deterministic' ? ''
+  // searchFollowUp is absent from releases sealed before it existed, so they render exactly as before.
+  // The reporter's draft becomes the client report, so its prompt never asks for the line.
+  const searchFollowUp = text.searchFollowUp === undefined || task.promptKind === 'reporting' ? '' : `\n${text.searchFollowUp}`
+  // The steering judge reads accepted research only: no web search text and no bug-hunting stage text.
+  const steering = isSteeringTask(task)
+  const search = task.providerClass === 'deterministic' || steering ? ''
     : task.promptKind === 'recon' ? reconSearchInstruction(definition, nativeSearchTool)
     : requirement !== undefined || definition.nativeSearch?.enabled === true
       ? `\n\n${requirement === undefined ? fill(text.searchOptional, { TOOL: nativeSearchTool })
         : `${trigger}, ${nativeSearchInstruction(definition, nativeSearchTool)}`}
 ${text.searchObjective}
-${text.searchPrivacy}` : ''
+${text.searchPrivacy}${searchFollowUp}${searchBudget(definition)}` : ''
   // Sealed only with submitCheck, so other releases render exactly as before.
   // Research also learns up front what ack3-submit's source-aware checks expect.
   const submitCheck = task.submitCheck === true && text.submitCheck !== undefined
-    ? `\n\n${text.submitCheck}${task.promptKind === 'research' ? `\n${RESEARCH_SUBMIT_CHECK_HINT}` : ''}` : ''
+    ? `\n\n${text.submitCheck}${task.promptKind === 'research' && !isSteeringTask(task) ? `\n${RESEARCH_SUBMIT_CHECK_HINT}` : ''}` : ''
   if (input.formatRepairOnly === true) {
     const diagnostics = input.diagnostics ?? []
     const correction = renderSameSessionOutputCorrection(definition, diagnostics, nativeSearchTool, task.promptKind)
     // The session already has the schema. Keep search repair focused on the security question.
-    return `${needsSearchInvestigation(diagnostics) ? correction : `${correction}${submissionInstruction(definition, task)}`}${submitCheck}`
+    // The reporter keeps its Severity line through corrections; no other task gets it.
+    const severity = task.promptKind === 'reporting' ? reportSeverity(definition, task, '\n\n') : ''
+    return `${needsSearchInvestigation(diagnostics) ? correction : `${correction}${submissionInstruction(definition, task)}`}${severity}${submitCheck}`
   }
   let prompt: string
   switch (task.promptKind) {
@@ -233,8 +324,8 @@ ${text.searchPrivacy}` : ''
     case 'coverage-union': prompt = 'Deterministically union every accepted coverage observation with source provenance; preserve all rows and dissent.'; break
     case 'negative-review': prompt = negativeReviewPrompt(definition, task, deadline); break
     case 'review-union': prompt = 'Deterministically union every accepted negative-review decision with reviewer provenance; preserve all references and dissent.'; break
-    case 'synthesis': prompt = synthesisPrompt(definition); break
-    case 'verification': prompt = verificationPrompt(definition, input.visibleArtifacts); break
+    case 'synthesis': prompt = synthesisPrompt(definition, input.visibleArtifacts); break
+    case 'verification': prompt = verificationPrompt(definition, task, input.visibleArtifacts); break
     case 'reporting': prompt = reportingPrompt(definition, task, input.visibleArtifacts); break
     case 'final-seal': prompt = 'Deterministically seal finding.md with the exact final observation-custody register.'; break
     case 'preflight': prompt = fill(definition.prompts.preflightInstructions,
@@ -243,14 +334,19 @@ ${text.searchPrivacy}` : ''
   const repair = input.diagnostics === undefined || input.diagnostics.length === 0
     ? ''
     : `\n\n${text.repairDiagnostics}\n${input.diagnostics.map(value => `- ${value}`).join('\n')}`
-  const stageInstructions = task.providerClass === 'deterministic' ? '' : `\n\nStage instructions:\n${definition.stagePrompts[(input.stageKind ?? definition.stages.find(stage => stage.waves.some(wave => wave.tasks.some(candidate => candidate.id === task.id)))?.kind) as import('./contracts.js').AuditStageKind]}`
+  const stageInstructions = task.providerClass === 'deterministic' || steering ? '' : `\n\nStage instructions:\n${definition.stagePrompts[(input.stageKind ?? definition.stages.find(stage => stage.waves.some(wave => wave.tasks.some(candidate => candidate.id === task.id)))?.kind) as import('./contracts.js').AuditStageKind]}`
+  // Only a research task with a sealed lens gets one, after the stage text; others render as before.
+  const lens = lensInstruction(definition, task)
   // Releases without a scope render exactly as before; their prompt digests are recorded. With
   // one, the scope comes first and a reminder last, where every model attends most.
   const scoped = task.providerClass !== 'deterministic' && definition.policy.scope !== undefined
   // Recon reads the scope as context; its bug-hunting rules do not apply to web research.
   const scopeHeader = scoped ? `${auditScopeHeader(definition, task.promptKind !== 'recon')}\n\n` : ''
   const scopeReminder = scoped && task.promptKind !== 'recon' ? `\n\n${text.scopeReminder}` : ''
-  return `${scopeHeader}${prompt}${stageInstructions}${search}${repair}${submissionInstruction(definition, task, requirement !== undefined)}${scopeReminder}${submitCheck}`
+  // Only a task whose pool has an advisor gets the advisor line; others render as before.
+  const advisor = task.advisor === undefined || text.advisor === undefined ? ''
+    : `\n\n${fill(text.advisor, { USES: String(task.advisor.maxUses) })}`
+  return `${scopeHeader}${prompt}${stageInstructions}${lens}${search}${repair}${submissionInstruction(definition, task, requirement !== undefined, repair === '')}${advisor}${scopeReminder}${submitCheck}`
 }
 
 export function renderSameSessionOutputCorrection(

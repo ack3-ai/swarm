@@ -9,7 +9,8 @@ import { advanceExperimentOneWave } from '../src/runner.js'
 import { discoveryDeadline } from '../src/discovery-clock.js'
 import { assertAgentAttemptPolicy, countedAttempt, retryAttemptLimit } from '../src/attempt-policy.js'
 import {
-  nextProviderBackoff, providerBackoffCapMs, providerBackoffUntil, providerTransientSignature,
+  isLoginBackoff, loginBackoffCapMs, nextProviderBackoff, providerBackoffCapMs, providerBackoffUntil,
+  providerTransientSignature, validProviderBackoff,
 } from '../src/provider-backoff.js'
 import { audit0Definition } from './support/audit0-config.js'
 import { compileExperimentConfig } from './support/compile-config.js'
@@ -40,8 +41,10 @@ it('classifies a provider-side failure per runner from the receipt alone, never 
   expect(signature(claude, { providerErrorCode: 'OVERLOADED' })).toBe('claude:OVERLOADED')
   expect(signature(claude, { providerErrorCode: 'SERVER_ERROR' })).toBe('claude:SERVER_ERROR')
   expect(signature(claude, { providerErrorCode: 'RATE_LIMIT', providerHttpStatus: 429 })).toBe('claude:RATE_LIMIT:429')
-  for (const code of ['AUTHENTICATION_FAILED', 'BILLING_ERROR', 'INVALID_REQUEST', 'MODEL_NOT_FOUND', 'UNKNOWN',
+  for (const code of ['BILLING_ERROR', 'INVALID_REQUEST', 'MODEL_NOT_FOUND', 'UNKNOWN',
     'MAX_OUTPUT_TOKENS', null]) expect(signature(claude, { providerErrorCode: code })).toBeNull()
+  // A login that stopped working waits for the operator's new login instead of ending the run (#3).
+  expect(signature(claude, { providerErrorCode: 'AUTHENTICATION_FAILED' })).toBe('claude:AUTH')
   // A 429 with an exhausted subscription window is a quota wait or rejection, not an outage.
   expect(signature(claude, { providerErrorCode: 'RATE_LIMIT', providerHttpStatus: 429, subscriptionLimits: {
     provider: 'claude', observedAt: '2030-01-01T00:00:00.000Z', exhausted: true, windows: [] } })).toBeNull()
@@ -56,7 +59,9 @@ it('classifies a provider-side failure per runner from the receipt alone, never 
   expect(signature(codex, { providerErrorCode: 'SERVER', providerHttpStatus: 400 })).toBeNull()
   expect(signature(codex, { providerErrorCode: 'RATE_LIMIT', providerHttpStatus: null })).toBeNull()
   expect(signature(codex, { providerErrorCode: 'TRANSPORT', providerHttpStatus: 502 })).toBeNull()
-  expect(signature(codex, { providerErrorCode: 'HTTP_401', providerHttpStatus: 401 })).toBeNull()
+  expect(signature(codex, { providerErrorCode: 'HTTP_400', providerHttpStatus: 400 })).toBeNull()
+  expect(signature(codex, { providerErrorCode: 'AUTH', providerHttpStatus: 401 })).toBe('codex:AUTH:401')
+  expect(signature(codex, { providerErrorCode: 'AUTH', providerHttpStatus: null })).toBe('codex:AUTH')
   expect(signature(codex, {})).toBeNull()
   expect(signature(codex, { providerErrorCode: 'SERVER', providerHttpStatus: 503, subscriptionLimits: {
     provider: 'codex', observedAt: '2030-01-01T00:00:00.000Z', exhausted: true, windows: [] } })).toBeNull()
@@ -66,8 +71,21 @@ it('classifies a provider-side failure per runner from the receipt alone, never 
   for (const code of ['TRANSPORT', 'TIMEOUT', 'STREAM_CLOSED', 'EMPTY_RESPONSE']) {
     expect(signature(dsh, { providerErrorCode: code })).toBe(`dsh:${code}`)
   }
-  for (const [code, status] of [['AUTH', 401], ['QUOTA_EXCEEDED', 429], ['INVALID_REQUEST', 400], ['HTTP_402', 402],
-    ['SERVER', 400]] as const) expect(signature(dsh, { providerErrorCode: code, providerHttpStatus: status })).toBeNull()
+  for (const [code, status] of [['AUTH', 401], ['INVALID_REQUEST', 400], ['SERVER', 400]] as const) {
+    expect(signature(dsh, { providerErrorCode: code, providerHttpStatus: status })).toBeNull()
+  }
+  // Exhausted platform credits (for example "dsh: QUOTA: 429 … insufficient_credits") wait for a top-up,
+  // also after the attempt made provider requests.
+  expect(signature(dsh, { providerErrorCode: 'QUOTA', providerHttpStatus: 429 })).toBe('dsh:CREDIT:429')
+  expect(signature(dsh, { providerErrorCode: 'QUOTA_EXCEEDED', providerHttpStatus: 429,
+    providerRequests: [{} as never] })).toBe('dsh:CREDIT:429')
+  expect(signature(dsh, { providerErrorCode: 'HTTP_402', providerHttpStatus: 402 })).toBe('dsh:CREDIT:402')
+  // A provider route outage waits too, even as a 400 (the runner marks it ROUTE_UNAVAILABLE).
+  expect(signature(dsh, { providerErrorCode: 'ROUTE_UNAVAILABLE', providerHttpStatus: 400 })).toBe('dsh:ROUTE_UNAVAILABLE:400')
+  expect(signature(dsh, { providerErrorCode: 'ROUTE_UNAVAILABLE', providerHttpStatus: null })).toBe('dsh:ROUTE_UNAVAILABLE')
+  expect(signature(claude, { providerErrorCode: 'ROUTE_UNAVAILABLE', providerHttpStatus: 400 })).toBeNull()
+  // Claude and Codex billing failures keep their own paths.
+  expect(signature(claude, { providerErrorCode: 'BILLING_ERROR', providerHttpStatus: 402 })).toBeNull()
 })
 
 it('marks the attempt failure it throws for a provider-side receipt, and only then', async () => {
@@ -251,4 +269,22 @@ it('a required DSH lane resumes its saved session after a backoff, as after any 
   expect(() => assertAgentAttemptPolicy(task, admission as never, scoped)).not.toThrow()
   expect(() => assertAgentAttemptPolicy(task, admission as never, scoped.map(({ providerBackoff: _backoff, ...value }) => value)))
     .toThrow(/agent attempt admission is invalid/)
+})
+
+it('waits up to 12 hours for a new login, on the same schedule, then counts failures again', () => {
+  expect(isLoginBackoff('codex:AUTH:401')).toBe(true)
+  expect(isLoginBackoff('claude:AUTH')).toBe(true)
+  expect(isLoginBackoff('dsh:AUTH:401')).toBe(false)
+  expect(isLoginBackoff('codex:SERVER:503')).toBe(false)
+  const prior: { attempt: number, providerBackoff: { signature: string, delayMs: number } }[] = []
+  for (let index = 0; ; index++) {
+    const backoff = nextProviderBackoff('codex:AUTH:401', prior)
+    if (backoff === null) break
+    expect(validProviderBackoff(backoff)).toBe(true)
+    prior.push({ attempt: index + 1, providerBackoff: backoff })
+  }
+  expect(prior.reduce((total, value) => total + value.providerBackoff.delayMs, 0)).toBe(loginBackoffCapMs)
+  expect(prior.slice(0, 5).map(value => value.providerBackoff.delayMs / minute)).toEqual([1, 2, 5, 15, 30])
+  // An ordinary outage keeps its 2-hour limit.
+  expect(nextProviderBackoff('codex:SERVER:503', prior.slice(0, 8))).toBeNull()
 })

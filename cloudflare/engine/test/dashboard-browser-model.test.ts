@@ -11,12 +11,72 @@ describe('run-control status display', () => {
     const saved = { pauses: [], blockedTasks: [], lastOutcome: { commandId: 'prior', status: 'applied' } }
     const applying = { kind: 'recorded', commandId: 'next', action: 'amend', status: 'applying', revision: 2 }
     const summary = evaluate(`controlSummary(${JSON.stringify(saved)}, ${JSON.stringify(applying)})`) as string
-    expect(summary).toContain('Saved decision prior: applied')
+    expect(summary).toContain('Last command prior: applied')
     expect(summary).toContain('Command journal next: amend · applying (revision 2)')
     expect(evaluate(`controlSummary(null, {kind:'unavailable'})`)).toBe('Command journal status unavailable')
     expect(html).toContain('This dashboard is read-only.')
   })
 
+  it('says what each pause holds back and what the last command did', () => {
+    const tasks = ['pool-pool-b-wave-6-research-1', 'pool-pool-b-wave-6-research-2',
+      'pool-pool-b-wave-7-research-1', 'pool-pool-b-wave-7-research-2']
+    const control = { pauses: [{ kind: 'tasks', taskIds: tasks }], blockedTasks: [],
+      lastOutcome: { commandId: 'pool-b-stop-after-6', status: 'applied' } }
+    const last = { commandId: 'pool-b-stop-after-6', action: 'pause', reason: 'pool-b stops after 6 waves',
+      scope: { kind: 'tasks', taskIds: tasks } }
+    const summary = evaluate(`controlSummary(${JSON.stringify(control)}, null, ${JSON.stringify(last)})`) as string
+    expect(summary).toContain('Paused: pool-b wave-6, wave-7 (4 tasks). Discovery stays open until you continue or cancel')
+    expect(summary).toContain('Last command pool-b-stop-after-6 (pause pool-b wave-6, wave-7 (4 tasks): "pool-b stops after 6 waves"): applied')
+    expect(evaluate(`pauseSummary([{kind:'stage',stageId:'synthesis'}])`))
+      .toBe('Paused: stage synthesis: it waits for continue. Earlier stages still finish; the paused stage waits for continue')
+    expect(evaluate(`pauseSummary([{kind:'pool',poolId:'deepseek',fromWave:3},{kind:'audit'}])`))
+      .toBe('Paused: pool deepseek from wave-3: no new wave starts; the whole audit: no new task starts. Discovery stays open until you continue or cancel')
+    expect(evaluate(`pauseSummary([{kind:'tasks',taskIds:['additive-wave-2-research-1','verifier']}])`))
+      .toBe('Paused: deepseek wave-2; verifier (2 tasks). Discovery stays open until you continue or cancel')
+    expect(evaluate(`pauseSummary([])`)).toBe('')
+  })
+
+})
+describe('finding filters', () => {
+  it('filters by status and stage and counts observations with their references', () => {
+    const findings = [
+      { id: 'C-1', inReport: true, disposition: 'candidate', verification: [{}], observationIds: ['O1', 'O2'], nodeIds: ['v1'] },
+      { id: 'U-1', inReport: false, disposition: 'unresolved', verification: [], observationIds: ['O3', 'O4', 'O5'], nodeIds: ['r1'] },
+      { id: 'R-1', inReport: false, disposition: 'refuted', verification: [], observationIds: ['O6'], nodeIds: [] },
+    ]
+    const nodes = [{ id: 'v1', kind: 'verification' }, { id: 'r1', kind: 'review' }]
+    const markup = evaluate(`findingFiltersMarkup(${JSON.stringify(findings)}, 'unresolved', ${JSON.stringify(nodes)})`) as string
+    expect(markup).toContain('All 6 obs · 3 refs')
+    expect(markup).toContain('Unresolved 3 obs · 1 refs')
+    expect(markup).toContain('In report 2 obs · 1 refs')
+    expect(markup).toContain('Reached review 5 obs · 2 refs')
+    expect(markup).toMatch(/class="chip active" data-finding-filter="unresolved"/)
+    expect(evaluate(`findingMatches(${JSON.stringify(findings[2])}, 'reviewed', ${JSON.stringify(nodes)})`)).toBe(false)
+  })
+})
+describe('operations panel', () => {
+  it('shows an applying banner, problems, state size, leases, lineage and the command list', () => {
+    const operations = {
+      problems: [{ kind: 'run-failed', severity: 'error', at: null, message: 'native launch authority conflict' },
+        { kind: 'rejected-attempt', severity: 'warning', at: null, taskId: 'research-1', attempt: 2, message: '<b>missing</b> submission' }],
+      commands: [{ auditId: 'a', commandId: 'cancel-1', action: 'cancel', status: 'applying', revision: 3 },
+        { auditId: 'a', commandId: 'pause-1', action: 'pause', status: 'rejected', revision: 2, detail: 'scope-unavailable' }],
+      stateBytes: 36_800_000, containerEstimate: { laneHours: 3.5, memoryGiB: 8, usd: 0.25 },
+      leases: [{ slotId: 'runtime-07', runs: [{ runId: 'fork-1', status: 'failed' }] }],
+      lineage: [{ runId: 'original', auditId: 'a', status: 'stopped' }],
+    }
+    const markup = evaluate(`operationsMarkup(${JSON.stringify(operations)})`) as string
+    expect(markup).toContain('Applying cancel cancel-1 (applying)')
+    expect(markup).toContain('Problems: 2 (1 errors)')
+    expect(markup).toMatch(/<details class="notice error" open><summary>Problems: 2/)
+    expect(markup).toContain('research-1 attempt 2 · &lt;b&gt;missing&lt;/b&gt; submission')
+    expect(markup).toContain("State 35.1 MB: over the coordinator's 24 MB, so commands are refused")
+    expect(markup).toContain('Containers about 3.5 lane-hours at 8 GiB, about $0.25 (estimate)')
+    expect(markup).toContain('Open slot leases: runtime-07: fork-1 (failed)')
+    expect(markup).toContain('Fork lineage: original (stopped) → this run')
+    expect(markup).toContain('Commands: 2')
+    expect(evaluate('operationsMarkup(undefined)')).toBe('')
+  })
 })
 describe('container observation incidents', () => {
   const fixture = `
@@ -83,6 +143,31 @@ describe('readable agent transcript', () => {
     ({state,html:agentTranscriptMarkup(state)});`) as any
   const event = (value: unknown, stream = 'stdout') => ({ at: '2026-09-26T20:00:00Z', stream, text: JSON.stringify(value) + '\n' })
 
+  it('picks the agent\'s last message, not its prompt, as the final message of a finished log', () => {
+    const { state } = transcript([
+      event({ type: 'user_message', text: 'Do the task.' }),
+      event({ type: 'text', text: 'Reading the entry point.' }),
+      event({ type: 'text', text: 'Done. Report: results/report.md' }),
+    ])
+    const final = evaluate(`const state=${JSON.stringify(state)}; finalMessageEntry(state)`) as any
+    expect(final.text).toBe('Done. Report: results/report.md')
+    expect(evaluate(`finalMessageMarkup(${JSON.stringify(final)})`)).toContain('<strong>Final message</strong>')
+    expect(evaluate('finalMessageEntry({entries:[]})')).toBeNull()
+  })
+
+  it('places a late-completing stderr line by its time among later stdout lines', () => {
+    const { state } = transcript([
+      { at: '2026-11-25T07:41:07Z', stream: 'stderr', text: 'apply_patch failed: context mismatch' },
+      { at: '2026-11-25T07:42:00Z', stream: 'stdout', text: 'Later message one\n' },
+      { at: '2026-11-25T07:42:30Z', stream: 'stdout', text: 'Later message two\n' },
+      { at: '2026-11-25T07:43:00Z', stream: 'stderr', text: '\n' },
+    ])
+    const texts = state.entries.map((entry: { text: string }) => entry.text)
+    const error = texts.findIndex((text: string) => text.includes('apply_patch failed'))
+    expect(error).toBeGreaterThanOrEqual(0)
+    expect(error).toBeLessThan(texts.findIndex((text: string) => text.includes('Later message one')))
+  })
+
   it('shows Claude text and paired MCP calls through the existing transcript view', () => {
     const { state } = transcript([
       event({ type: 'assistant', message: { content: [
@@ -106,7 +191,9 @@ describe('readable agent transcript', () => {
       appendAgentTranscript(state,[${JSON.stringify({ at: '2026-09-26T20:00:02Z', stream: 'stdout', text: text.slice(25) })}]);
       state;`) as any
     expect(result.entries).toHaveLength(2)
-    expect(result.entries[1]).toMatchObject({ title: 'Reasoning', text: 'Inspect the boundary.\nThen compare the callers.', at: '2026-09-26T20:00:00Z' })
+    // Entries sit in time order: the reasoning line started before the stderr line, though it completed after it.
+    expect(result.entries[0]).toMatchObject({ title: 'Reasoning', text: 'Inspect the boundary.\nThen compare the callers.', at: '2026-09-26T20:00:00Z' })
+    expect(result.entries[1]).toMatchObject({ kind: 'error' })
   })
 
   it('shows DSH messages, tool inputs/results and quota errors as readable entries', () => {
@@ -248,7 +335,7 @@ describe('readable agent transcript', () => {
   it('explains deterministic accepted steps without requesting a model transcript', () => {
     const elements = new Map<string, any>()
     const document = { querySelectorAll: () => [], getElementById(id: string) {
-      if (!elements.has(id)) elements.set(id, { textContent: '', innerHTML: '', value: '' })
+      if (!elements.has(id)) elements.set(id, { querySelectorAll: () => [], textContent: '', innerHTML: '', value: '' })
       return elements.get(id)
     } }
     const calls = runInNewContext(`${functions}
@@ -289,7 +376,7 @@ describe('dashboard browser accounting', () => {
   it.each(['tokens', 'time', 'throughput'])('charts started waves without compressing %s behind planned waves', metric => {
     const elements = new Map<string, any>()
     const document = { getElementById(id: string) {
-      if (!elements.has(id)) elements.set(id, { textContent: '', innerHTML: '', value: '' })
+      if (!elements.has(id)) elements.set(id, { querySelectorAll: () => [], textContent: '', innerHTML: '', value: '' })
       return elements.get(id)
     } }
     const showPlanned = runInNewContext(`${functions}
@@ -319,7 +406,7 @@ describe('dashboard browser accounting', () => {
   it('shows an empty chart for an unstarted stage while keeping its planned waves selectable', () => {
     const elements = new Map<string, any>()
     const document = { getElementById(id: string) {
-      if (!elements.has(id)) elements.set(id, { textContent: '', innerHTML: '', value: '' })
+      if (!elements.has(id)) elements.set(id, { querySelectorAll: () => [], textContent: '', innerHTML: '', value: '' })
       return elements.get(id)
     } }
     runInNewContext(`${functions}
@@ -366,7 +453,7 @@ describe('dashboard browser accounting', () => {
     const document = {
       querySelectorAll: () => [],
       getElementById(id: string) {
-        if (!elements.has(id)) elements.set(id, { textContent: '', innerHTML: '', hidden: false })
+        if (!elements.has(id)) elements.set(id, { querySelectorAll: () => [], textContent: '', innerHTML: '', hidden: false })
         return elements.get(id)
       },
     }
@@ -386,7 +473,7 @@ describe('dashboard browser accounting', () => {
     const document = {
       querySelectorAll: () => [],
       getElementById(id: string) {
-        if (!elements.has(id)) elements.set(id, { textContent: '', innerHTML: '', hidden: false })
+        if (!elements.has(id)) elements.set(id, { querySelectorAll: () => [], textContent: '', innerHTML: '', hidden: false })
         return elements.get(id)
       },
     }
@@ -445,7 +532,7 @@ describe('dashboard browser accounting', () => {
   it('discards an old agent log response after switching runs, even if cancellation is ignored', async () => {
     const elements = new Map<string, any>()
     const document = { getElementById(id: string) {
-      if (!elements.has(id)) elements.set(id, { textContent: '', innerHTML: '', value: '', checked: false })
+      if (!elements.has(id)) elements.set(id, { querySelectorAll: () => [], textContent: '', innerHTML: '', value: '', checked: false })
       return elements.get(id)
     } }
     let finish!: (value: unknown) => void
@@ -534,7 +621,7 @@ describe('dashboard browser accounting', () => {
   it.each(['failed', 'stopped', 'incomplete'])('keeps the %s wave visible and selected without suggesting ongoing work', status => {
     const elements = new Map<string, any>()
     const document = { getElementById(id: string) {
-      if (!elements.has(id)) elements.set(id, { textContent: '', innerHTML: '', value: '' })
+      if (!elements.has(id)) elements.set(id, { querySelectorAll: () => [], textContent: '', innerHTML: '', value: '' })
       return elements.get(id)
     } }
     runInNewContext(`${functions}
@@ -592,6 +679,13 @@ describe('dashboard browser accounting', () => {
     expect(evaluate(`${data}selectedStage='verify';progressWave().stageId`)).toBe('verify')
     expect(evaluate(`${data}snapshot.waves[1].status='complete';progressWave().id`)).toBe('wave-1')
   })
+  it('names the lens of a research lane on its card', () => {
+    const card = (lens: string) => evaluate(`laneCard({agentId:'agent',taskId:'task',model:'model',provider:'fixture',role:'researcher',
+      ${lens}status:'accepted',lastAttempt:1,lastReceiptAt:null,rejectedAttempts:0,usage:sum([]),provisionalUsage:sum([])})`) as string
+    expect(card(`lens:'<edge-values>',`)).toContain('<small>model · researcher · lens &lt;edge-values&gt;</small>')
+    expect(card('')).toContain('<small>model · researcher</small>')
+  })
+
   it('renders zero-usage lanes and escapes their labels while keeping provisional accounting explicit', () => {
     const card = evaluate(`laneCard({agentId:'<agent>',taskId:'task',model:'<model>',provider:'fixture',role:'<role>',
       status:'awaiting-result',lastAttempt:null,lastReceiptAt:null,rejectedAttempts:0,usage:sum([]),provisionalUsage:sum([])})`) as string
@@ -803,7 +897,7 @@ describe('configuration and history controls', () => {
   it('resumes Follow before a hidden-tab request finishes aborting', async () => {
     const elements = new Map<string, any>()
     const document = { hidden: false, getElementById(id: string) {
-      if (!elements.has(id)) elements.set(id, { textContent: '', innerHTML: '', value: '', checked: true })
+      if (!elements.has(id)) elements.set(id, { querySelectorAll: () => [], textContent: '', innerHTML: '', value: '', checked: true })
       return elements.get(id)
     } }
     const requests: Array<{ reject: (error: Error) => void }> = []
@@ -956,5 +1050,164 @@ describe('baseline build setting', () => {
     const content = elements.get('configuration-content').innerHTML
     expect(content).toContain('<dt>Claude accounts (claude)</dt><dd>CLAUDE_A_OAUTH_TOKEN, CLAUDE_B_OAUTH_TOKEN, CLAUDE_C_OAUTH_TOKEN</dd>')
     expect(content).not.toContain('Claude accounts (single)')
+  })
+
+  it('names the pools with their own prompt texts and their digest', () => {
+    const elements = new Map<string, any>()
+    const document = { getElementById(id: string) {
+      if (!elements.has(id)) elements.set(id, { textContent: '', innerHTML: '' })
+      return elements.get(id)
+    } }
+    runInNewContext(`${functions}
+      snapshot={configuration:{target:{runtime:{}},pools:[],poolPrompts:[{pool:"kimi",digest:"${'ab'.repeat(32)}"}]}};
+      renderConfiguration();`, { document })
+    expect(elements.get('configuration-content').innerHTML).toContain(`<dt>Prompts (kimi)</dt><dd>Custom prompts · sha256 ${'ab'.repeat(6)}</dd>`)
+    runInNewContext(`${functions}
+      snapshot={configuration:{target:{runtime:{}},pools:[]}};
+      renderConfiguration();`, { document })
+    expect(elements.get('configuration-content').innerHTML).not.toContain('Prompts (')
+  })
+
+  it('lists the lenses in the run configuration only when the release has them', () => {
+    const elements = new Map<string, any>()
+    const document = { getElementById(id: string) {
+      if (!elements.has(id)) elements.set(id, { textContent: '', innerHTML: '' })
+      return elements.get(id)
+    } }
+    runInNewContext(`${functions}
+      snapshot={configuration:{target:{runtime:{}},pools:[],lenses:["state-order","<edge>"]}};
+      renderConfiguration();`, { document })
+    expect(elements.get('configuration-content').innerHTML).toContain('<dt>Lenses</dt><dd>state-order, &lt;edge&gt;</dd>')
+    runInNewContext(`${functions}
+      snapshot={configuration:{target:{runtime:{}},pools:[]}};
+      renderConfiguration();`, { document })
+    expect(elements.get('configuration-content').innerHTML).not.toContain('Lenses')
+  })
+})
+
+describe('empty run list', () => {
+  const response = (body: unknown) => ({ ok: true, status: 200, json: async () => body })
+  function page(responses: unknown[], options: { hidden?: boolean } = {}) {
+    const elements = new Map<string, any>()
+    const element = () => ({ textContent: '', innerHTML: '', className: '', hidden: false, options: [] as any[],
+      replaceChildren() { this.options = [] }, append(option: any) { this.options.push(option) } })
+    const document = { hidden: options.hidden ?? false,
+      getElementById(id: string) { if (!elements.has(id)) elements.set(id, element()); return elements.get(id) },
+      createElement: () => ({ value: '', textContent: '' }) }
+    const timers = new Map<number, { run: () => void, ms: number }>()
+    let next = 0
+    const requests: string[] = []
+    const context = runInNewContext(`${functions}
+      ({ listRuns, schedule, state: () => ({ emptyRuns, snapshot, isExample }), setExample: value => { isExample = value } });`, {
+      document, AbortController,
+      setTimeout: (run: () => void, ms: number) => { timers.set(++next, { run, ms }); return next },
+      clearTimeout: (id: number) => { timers.delete(id) },
+      fetch: async (path: string) => { requests.push(path); return responses.shift() },
+    }) as { listRuns(): Promise<void>, schedule(): void, state(): any, setExample(value: boolean): void }
+    return { elements, document, timers, requests, ...context }
+  }
+
+  it('decides from the first page whether to load a run or show the empty state', () => {
+    expect(evaluate(`[runListOutcome({runs:[]},false), runListOutcome({runs:[{id:'r'}]},false), runListOutcome({runs:[]},true)]`))
+      .toEqual(['empty', 'load', 'append'])
+  })
+
+  it('offers a way back from the Example: the Example button becomes "Back to audits" and reconnects', () => {
+    expect(evaluate(`[exampleButtonLabel(false), exampleButtonLabel(true)]`)).toEqual(['Example', 'Back to audits'])
+    expect(html).toContain('$("example").addEventListener("click", () => (isExample ? connect() : showExample()));')
+    for (const fn of ['function loadExample() {', 'function connect() {']) {
+      const body = html.slice(html.indexOf(fn), html.indexOf('\n      }\n', html.indexOf(fn)))
+      expect(body, fn).toContain('syncExampleButton();')
+    }
+  })
+
+  it('re-checks an empty list about every 15 s, only while the tab is visible and not in Example mode', () => {
+    expect(evaluate(`[emptyRunsPollDelay(true,false,false), emptyRunsPollDelay(true,true,false),
+      emptyRunsPollDelay(true,false,true), emptyRunsPollDelay(false,false,false)]`)).toEqual([15000, null, null, null])
+  })
+
+  it('shows a calm empty state without the tabs, stage bar or sections, then loads the first audit that appears', async () => {
+    const view = page([response({ runs: [], nextCursor: null }), response({ runs: [], nextCursor: null }),
+      response({ runs: [{ id: 'run-1', status: 'running' }], nextCursor: null }), response({ schemaVersion: 1, agents: [] })])
+    await view.listRuns()
+    const shown = (id: string) => !view.elements.get(id).hidden
+    expect(view.elements.get('notice').textContent)
+      .toBe('No audits yet. New audits appear here automatically. Use Example to preview the dashboard.')
+    expect(shown('notice')).toBe(true)
+    expect(shown('error')).toBe(false)
+    for (const id of ['view-nav', 'stages', 'stats', 'overview', 'lineage', 'handovers', 'costs', 'report', 'configuration']) {
+      expect(shown(id), id).toBe(false)
+    }
+    expect([...view.timers.values()].map(timer => timer.ms)).toEqual([15000])
+    // Still empty: check again.
+    await [...view.timers.values()][0]!.run()
+    expect(view.requests).toHaveLength(2)
+    expect([...view.timers.values()].map(timer => timer.ms)).toEqual([15000])
+    // The first audit appears: it is loaded as usual and the empty-state check stops.
+    await [...view.timers.values()][0]!.run()
+    expect(view.requests.slice(2)).toEqual(['/dashboard/api/runs?limit=30', '/dashboard/api/runs/run-1'])
+    expect(view.state().emptyRuns).toBe(false)
+    expect(view.timers.size).toBe(0)
+  })
+
+  it('does not check while the tab is hidden or in Example mode, and resumes when the tab is visible', async () => {
+    const view = page([response({ runs: [], nextCursor: null })], { hidden: true })
+    await view.listRuns()
+    expect(view.timers.size).toBe(0)
+    view.document.hidden = false
+    view.schedule()
+    expect(view.timers.size).toBe(1)
+    view.setExample(true)
+    view.schedule()
+    expect(view.timers.size).toBe(0)
+  })
+
+  it('keeps real failures in the error banner', async () => {
+    const view = page([{ ok: false, status: 403 }])
+    await view.listRuns()
+    expect(view.elements.get('error').hidden).toBe(false)
+    expect(view.elements.get('error').textContent).toContain('Cloudflare Access session has expired')
+    expect(view.state().emptyRuns).toBe(false)
+    expect(view.timers.size).toBe(0)
+    const failing = page([response({ runs: [], nextCursor: null }), { ok: false, status: 500 }])
+    await failing.listRuns()
+    await [...failing.timers.values()][0]!.run()
+    expect(failing.elements.get('error').textContent).toBe('Read failed (500). The last snapshot remains visible.')
+    expect(failing.elements.get('error').hidden).toBe(false)
+    // A failed re-check of an empty list keeps checking.
+    expect([...failing.timers.values()].map(timer => timer.ms)).toEqual([15000])
+  })
+})
+describe('agent log and report reading', () => {
+  it('drops the partial first line of each stream after skipping to the newest log parts', () => {
+    const rows = [
+      { at: '2026-11-24T08:00:00Z', stream: 'stdout', text: 'tail of a skipped line"}\n{"type":"text","text":"newest"}\n' },
+      { at: '2026-11-24T08:00:01Z', stream: 'stderr', text: 'partial diag' },
+      { at: '2026-11-24T08:00:02Z', stream: 'stderr', text: 'nostic\nfresh diagnostic\n' },
+    ]
+    const result = evaluate(`const state=newAgentTranscript(true);appendAgentTranscript(state,${JSON.stringify(rows)},true);
+      state.entries.map(e => e.text)`) as string[]
+    expect(result).toEqual(['newest', 'fresh diagnostic'])
+    const whole = evaluate(`const state=newAgentTranscript();appendAgentTranscript(state,${JSON.stringify(rows.slice(0, 1))},true);
+      state.entries.length`)
+    expect(whole).toBe(2)
+  })
+
+  it('orders consecutive report items most severe first and leaves other sections in place', () => {
+    const result = evaluate(`
+      const parent = { children: [], insertBefore(node, anchor) {
+        this.children.splice(this.children.indexOf(node), 1);
+        const at = anchor ? this.children.indexOf(anchor) : this.children.length;
+        this.children.splice(at, 0, node);
+      } };
+      const node = (tagName, textContent) => { const n = { tagName, textContent };
+        Object.defineProperty(n, 'nextSibling', { get: () => parent.children[parent.children.indexOf(n) + 1] ?? null }); return n; };
+      parent.children = [node('H1','Report'), node('H2','Report item C-1: low'), node('P','Severity: Low'),
+        node('H2','Report item C-2: high'), node('P','Severity: High'), node('H2','Report item REF-OPEN-1: medium'),
+        node('P','Severity: Medium'), node('H2','Report item C-3: none'), node('H2','Not submitted'), node('P','C-9 refuted')];
+      sortReportBySeverity(parent);
+      parent.children.map(n => n.textContent)`) as string[]
+    expect(result).toEqual(['Report', 'Report item C-2: high', 'Severity: High', 'Report item REF-OPEN-1: medium',
+      'Severity: Medium', 'Report item C-1: low', 'Severity: Low', 'Report item C-3: none', 'Not submitted', 'C-9 refuted'])
   })
 })

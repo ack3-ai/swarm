@@ -1,4 +1,4 @@
-import { copyState } from './state-copy.js'
+import { copyState, deepFreeze } from './state-copy.js'
 import { selectedTaskExecutionIds } from './task-occurrences.js'
 import type { CloudflareRunStore } from './cloudflare-storage.js'
 import type { AgentRequest, InFlightAgentAttempt, RunState, RuntimeRelease } from './contracts.js'
@@ -38,7 +38,7 @@ export async function readCommandSource(journal: RunCommandJournal, runs: Pick<C
   }
   assertWholeExecutionStop(operation.command)
   const { source, command } = operation
-  const state = copyState(await runs.getStateAt(source.authority.executionId, source.state))
+  const state = copyState(await runs.getStateAt(source.authority.executionId, source.state, { shared: true }))
   if (state.runId !== source.authority.executionId || canonicalJson(source.authority) !== canonicalJson(state.executionAuthority)
     || source.authority.auditId !== state.rootRunId || state.rootRunId !== operation.auditId
     || state.stateGeneration !== source.state.generation || await sha256(state) !== source.state.digest
@@ -54,6 +54,8 @@ export async function readCommandDispatchEvidence(input: {
   commandId: string
   dispatchDigest: string
   allowSettled?: boolean
+  /** One pool for a reader of several dispatches: their visible research repeats. */
+  strings?: Map<string, string>
 }) {
   const { commandId, dispatchDigest } = input
   const { operation, state } = await readCommandSource(input.journal, input.runs, commandId, input.allowSettled)
@@ -61,13 +63,14 @@ export async function readCommandDispatchEvidence(input: {
   const finished = state.journal.filter(event => event.type === 'agent.attempt-admitted'
     && (event.payload as InFlightAgentAttempt).dispatchDigest === dispatchDigest)
   if (admissions.length !== 1 && finished.length !== 1) throw new RunCommandConflict('operation-conflict', 'dispatch is not active in this command source')
-  const savedDispatch = await input.runs.getAgentDispatch(state.runId, dispatchDigest)
-  const dispatch = savedDispatch === null ? null : deepClone(savedDispatch)
+  const savedDispatch = await input.runs.getAgentDispatch(state.runId, dispatchDigest, input.strings)
+  // A private container copy; strings are immutable and stay shared (structuredClone duplicated megabytes).
+  const dispatch = savedDispatch === null ? null : copyState(savedDispatch, new Map(), input.strings)
   if (dispatch === null) throw new TransientRunFailure('admitted dispatch evidence has not been preserved yet')
   const { request } = dispatch
-  if (admissions.length === 1) await assertRecordedTaskAdmission(state, request, digest => input.runs.getRelease(digest), input.runs.executionSources())
+  if (admissions.length === 1) await assertRecordedTaskAdmission(state, request, digest => input.runs.getRelease(digest), input.runs.executionSources({ shared: true }))
   else await assertFinishedSelectedTaskAdmission(state, request, finished[0]!.digest,
-    digest => input.runs.getRelease(digest), input.runs.executionSources())
+    digest => input.runs.getRelease(digest), input.runs.executionSources({ shared: true }))
   assertWholeExecutionStop(operation.command)
   if (dispatch.dispatchDigest !== dispatchDigest || await sha256(request) !== dispatchDigest
     || !/^[a-f0-9]{64}$/.test(dispatch.nativeRequestDigest)) {
@@ -104,6 +107,11 @@ export function cancellationKey(runId: string, requestDigest: string) {
  * writer still checks the operation and predecessor in its publication CAS. */
 export class NativeCommandEvidence {
   readonly nativeRequests: Dispatch[] = []
+  private readonly nativeRequestKeys = new Set<string>()
+  /** Shared by every dispatch this reader loads (see readCommandDispatchEvidence). */
+  private readonly strings = new Map<string, string>()
+  /** Visible research records by digest: every dispatch of an audit repeats most of them. */
+  private readonly visibleRecords = new Map<string, unknown>()
   readonly nativeActors: Array<{ sandboxName: string; objectId: string }> = []
   readonly runtimes: RuntimeRelease[] = []
   constructor(private readonly context: NativeCommandEvidenceContext) {}
@@ -120,16 +128,40 @@ export class NativeCommandEvidence {
 
   async dispatch(auditId: string, commandId: string, dispatchDigest: string, allowSettled = false) {
     const result = await readCommandDispatchEvidence({ journal: new RunCommandJournal(this.context.index, auditId),
-      runs: this.context.runs, commandId, dispatchDigest, allowSettled })
-    this.nativeRequests.push(deepClone(result.dispatch))
+      runs: this.context.runs, commandId, dispatchDigest, allowSettled, strings: this.strings })
+    await this.shareVisibleArtifacts(result.dispatch)
+    this.rememberNativeRequest(result.dispatch)
     return result
+  }
+
+  /** The verified dispatch is this reader's private copy: hold each equal visible record once,
+   * frozen, and freeze the dispatch so no reader can change evidence another reader shares. */
+  private async shareVisibleArtifacts(dispatch: Dispatch) {
+    const visible = dispatch.request.visibleArtifacts as unknown[] | undefined
+    if (Array.isArray(visible)) {
+      for (let index = 0; index < visible.length; index++) {
+        const digest = await sha256(visible[index])
+        const shared = this.visibleRecords.get(digest)
+        if (shared !== undefined) visible[index] = shared
+        else this.visibleRecords.set(digest, deepFreeze(visible[index]))
+      }
+    }
+    deepFreeze(dispatch)
+  }
+
+  /** Each verified dispatch once: the same request reached through several paths has one native projection. */
+  private rememberNativeRequest(dispatch: Dispatch) {
+    const key = `${dispatch.dispatchDigest}:${dispatch.nativeRequestDigest}`
+    if (this.nativeRequestKeys.has(key)) return
+    this.nativeRequestKeys.add(key)
+    this.nativeRequests.push(Object.isFrozen(dispatch) ? dispatch : copyState(dispatch, new Map(), this.strings))
   }
 
   async finishedDispatch(source: RunState, admissionDigest: string) {
     const { runs, artifacts, index } = this.context
     const closed = await readSettledFinishedExecution(source, admissionDigest, { runs,
       authority: new ExecutionAuthorityStore(index), receipts: new R2AgentExecutionReceiptStore(artifacts) })
-    if (closed !== null) this.nativeRequests.push(deepClone(closed.dispatch))
+    if (closed !== null) this.rememberNativeRequest(closed.dispatch)
     return closed
   }
 
@@ -192,7 +224,7 @@ export class NativeCommandEvidence {
   }
 
   async cancellationWinner(request: AgentRequest, nativeRequestDigest: string, winner: string, traversal: StopTraversal = new Map()): Promise<boolean> {
-    request = deepClone(request)
+    request = copyState(request, new Map(), this.strings)
     const { artifacts } = this.context
     const object = await artifacts.get(cancellationKey(request.runId, nativeRequestDigest))
     if (object === null) return false
@@ -236,7 +268,7 @@ export class NativeCommandEvidence {
     }
     const authority = new ExecutionAuthorityStore(index), owner = operation.source!.authority
     if (!await authority.hasTaskLaunch(owner, admission.execution.taskExecutionId)) return
-    const source = await runs.getStateAt(owner.executionId, operation.source!.state)
+    const source = await runs.getStateAt(owner.executionId, operation.source!.state, { shared: true })
     const historical: string[] = []
     const finished = new Set(source.journal.filter(event => event.type === 'agent.attempt-finished')
       .map(event => (event.payload as { admissionDigest?: string }).admissionDigest))
@@ -257,7 +289,7 @@ export class NativeCommandEvidence {
     const { runs } = this.context
     const dispatches = new Map<string, Dispatch>()
     for (const admission of source.inFlightAgentAttempts ?? []) {
-      if (await runs.getAgentDispatch(source.runId, admission.dispatchDigest!) === null) {
+      if (await runs.getAgentDispatch(source.runId, admission.dispatchDigest!, this.strings) === null) {
         await this.unreservedDispatch(operation, admission)
         continue
       }

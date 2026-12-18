@@ -116,6 +116,8 @@ export class RunMachine {
   get definition(): ExperimentDefinition { return this.configuredDefinition }
   private current: RunState
   get importedSeed(): StageForkSeed | undefined { return this.releases.importedSeed }
+  /** Read-only: never change the returned seed. */
+  get importedSeedView(): Readonly<StageForkSeed> | undefined { return this.releases.importedSeedView }
   get importedDiscoveryWaits() { return this.releases.importedDiscoveryWaits ?? [] }
   get importedAvailability() { return this.releases.importedAvailability }
 
@@ -594,14 +596,17 @@ export class RunMachine {
 
   async assertWaveComplete(stageId: string, wave: WaveDefinition): Promise<void> {
     const records = this.current.artifacts.filter((artifact) => artifact.stageId === stageId && artifact.waveId === wave.id)
-    const imported = new Set(this.importedSeed?.artifacts.map(record => canonicalJson(record)) ?? [])
+    // Digests, not canonical text: a fork imports megabytes of research records.
+    const imported = new Set(await Promise.all(this.importedSeedView?.artifacts.map(record => sha256(record)) ?? []))
+    const importedRecords = new Set<ArtifactRecord>()
+    for (const record of records) if (imported.has(await sha256(record))) importedRecords.add(record)
     for (const record of records) {
-      if (imported.has(canonicalJson(record))) continue
+      if (importedRecords.has(record)) continue
       if (record.execution === undefined) throw new Error('completed task lacks its selected occurrence')
       assertAcceptedTaskOccurrence(selectedTaskOccurrence(this.current, record.taskId), record)
     }
     const tasks = await Promise.all(wave.tasks.map(task => {
-      if (records.some(record => record.taskId === task.id && imported.has(canonicalJson(record)))) return task
+      if (records.some(record => record.taskId === task.id && importedRecords.has(record))) return task
       const selected = admittedTaskOccurrence(this.current.waveAdmission, task.id)
       return this.releases.task(selected.configuration, { stageId, waveId: wave.id, taskId: task.id }, selected.taskDigest)
     }))
@@ -766,7 +771,8 @@ export class RunMachine {
       throw new Error('discovery coalescing lacks its prior material completion')
     }
     const progress = completeDiscoveryProgress(scheduler, admission, {
-      materialDelta, unavailable, stopOnSaturation: this.definition.stopOnSaturation !== false,
+      // With a judge no pool parks on its own reports: the judge's repeat rate is the stop signal (steering.ts).
+      materialDelta, unavailable, stopOnSaturation: this.definition.stopOnSaturation !== false && this.definition.steering === undefined,
       coalesced: predecessor !== undefined,
     })
     const artifactRefs = records.map(record => ({ id: record.id, contentDigest: record.contentDigest }))
@@ -890,8 +896,8 @@ export class RunMachine {
     const next = normalizeCursor(this.definition, { stageIndex: endedStageIndex + 1, waveIndex: 0 })
     if (this.current.cursor.stageIndex > next.stageIndex) throw new Error('cannot end an earlier stage after later work started')
     const permitted = ['preflight-passed', 'stage-complete', 'two-distinct-complete-saturation-cohorts',
-      'phase-deadline', 'insufficient-time-for-full-wave', 'measured-budget-inability', 'safety-ceiling-reached',
-      'completion-contract-passed']
+      'phase-deadline', 'insufficient-time-for-full-wave', 'measured-budget-inability', 'safety-ceiling-reached', 'operator-closed',
+      'completion-contract-passed', 'steering-flat']
     if (!permitted.includes(reason)) {
       throw new TypeError('stage end reason is invalid')
     }

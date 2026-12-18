@@ -46,6 +46,9 @@ function nativeControlIntent(authorityParameter: string): string {
       AND json_extract(effect.operation_json, '$.nativeEffect.kind') = 'revoke-admission')`
 }
 
+/** An earlier launch of the same task execution has no settlement yet. */
+export const unsettledTaskLaunch = 'native launch reservation is missing or conflicts with unsettled task work'
+
 export class ExecutionAuthorityStore {
   constructor(private readonly index: D1Database) {}
 
@@ -167,7 +170,7 @@ export class ExecutionAuthorityStore {
     }
     if (row.cancellation_pending !== 0) throw new RunCommandConflict('operation-conflict', 'native launch has no active execution authority')
     if (row.state_key !== key || row.state_generation !== expected.generation) return false
-    if (row.task_execution_id !== taskExecutionId) throw new RunCommandConflict('operation-conflict', 'native launch reservation is missing or conflicts with unsettled task work')
+    if (row.task_execution_id !== taskExecutionId) throw new RunCommandConflict('operation-conflict', unsettledTaskLaunch)
     return true
   }
 

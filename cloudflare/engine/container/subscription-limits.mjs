@@ -25,15 +25,29 @@ export function codexSubscriptionLimits(response, observedAt = new Date().toISOS
 }
 
 export function claudeSubscriptionLimits(info, observedAt = new Date().toISOString()) {
-  // SDK rate_limit_event utilization is a fraction; /usage uses percentages.
-  const used = typeof info?.utilization === 'number' ? info.utilization * 100 : null
-  return { provider: 'claude', observedAt,
-    windows: info?.rateLimitType ? [{
-      name: info.rateLimitType, usedPercent: percent(used) ? used : null,
-      resetsAt: typeof info.resetsAt === 'number' ? reset(info.resetsAt * 1000) : null,
-    }] : [],
-    exhausted: info?.status === 'rejected',
+  // SDK rate_limit_event utilization is a fraction; /usage uses percentages. The SDK leaves the top-level
+  // utilization out and sends an undeclared unifiedWindows map ({ five_hour: { utilization, resetsAt } }),
+  // so that map is optional, untrusted input.
+  const object = value => value !== null && typeof value === 'object' && !Array.isArray(value)
+  const unified = object(info?.unifiedWindows) ? info.unifiedWindows : {}
+  const entry = name => Object.hasOwn(unified, name) && object(unified[name]) ? unified[name] : {}
+  const window = (name, utilization, resetsAt) => {
+    const used = typeof utilization === 'number' ? utilization * 100 : null
+    return { name, usedPercent: percent(used) ? used : null, resetsAt: typeof resetsAt === 'number' ? reset(resetsAt * 1000) : null }
   }
+  const exhausted = info?.status === 'rejected'
+  const named = info?.rateLimitType
+  // The quota wait (claude-runner.mjs) reads exhausted and windows[0].resetsAt: on a rejection the first window
+  // stays the rateLimitType window with the top-level reset only, or there is none, exactly as before.
+  const windows = named ? [window(named, typeof info.utilization === 'number' ? info.utilization : entry(named).utilization,
+    typeof info.resetsAt === 'number' || exhausted ? info.resetsAt : entry(named).resetsAt)] : []
+  if (named || !exhausted) {
+    for (const name of Object.keys(unified)) {
+      if (windows.length >= 16) break
+      if (name !== named && /^[a-zA-Z0-9_-]{1,80}$/.test(name)) windows.push(window(name, entry(name).utilization, entry(name).resetsAt))
+    }
+  }
+  return { provider: 'claude', observedAt, windows, exhausted }
 }
 
 export function latestSubscriptionLimits(stdout) {
@@ -126,5 +140,29 @@ export function subscriptionWaitStatusReader(maxLineCharacters = 64 * 1024) {
       }
     }
     return statuses
+  }
+}
+
+/** ack3-time-left subtracts the quota waits the root runner records here (time-left.mjs). */
+export const TIME_BUDGET_WAITS_PATH = '/control/time-budget-waits.json'
+
+/** Completed quota waits (`subscription_wait` lines, any provider) from one output stream, line by line.
+ * A line longer than the bound is skipped rather than buffered. */
+export function completedWaitReader(maxLineCharacters = 64 * 1024) {
+  let pending = ''
+  let skipping = false
+  return text => {
+    const lines = (pending + text).split('\n')
+    pending = lines.pop() ?? ''
+    if (skipping && lines.length > 0) { lines.shift(); skipping = false }
+    if (pending.length > maxLineCharacters) { pending = ''; skipping = true }
+    const waits = []
+    for (const line of lines) {
+      if (!line.includes('"subscription_wait"')) continue
+      let event
+      try { event = JSON.parse(line) } catch { continue }
+      if (event?.type === 'subscription_wait' && validSubscriptionWaits([event.wait])) waits.push(event.wait)
+    }
+    return waits
   }
 }

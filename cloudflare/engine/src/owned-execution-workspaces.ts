@@ -19,8 +19,8 @@ export async function currentExecutionWorkspaceTasks(state: RunState, runs: Pick
     await sources.assertSelected(state)
   }
   const definition = (await runs.getRelease(state.releaseDigest)).body.definition
-  const releases = await ExecutionReleases.create(definition, state, digest => runs.getRelease(digest), runs.executionSources())
-  const records = await recordedWorkspaceTasks(definition, state, releases.importedSeed)
+  const releases = await ExecutionReleases.create(definition, state, digest => runs.getRelease(digest), runs.executionSources({ shared: true }))
+  const records = await recordedWorkspaceTasks(definition, state, releases.importedSeedView)
   const inherited = records.filter(record => record.execution !== undefined
     ? record.execution.runId !== state.runId || canonicalJson(record.execution.runtimeRelease ?? null) !== canonicalJson(state.runtimeRelease ?? null)
     : record.mutationOwner !== undefined && canonicalJson(record.mutationOwner.authority) !== canonicalJson(state.executionAuthority))

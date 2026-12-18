@@ -7,7 +7,9 @@ import type { AgentRequest, AgentResult, ArtifactRecord, ExperimentDefinition, T
 import { canonicalJson, sha256 } from '../src/canonical.js'
 import { acceptedEvidencePath, researchEvidencePaths, researchIndexPath, writeAccepted } from '../src/accepted-mounts.js'
 import { isLateUpstreamHandoffCandidate } from '../src/late-upstream-handoff.js'
-import { DEFAULT_POC_CAPTURE, DEFAULT_POC_REVIEW, INSTRUCTION_KEYS, RESEARCH_DELTA_INSTRUCTION_KEYS, SCRATCH_CAPTURE } from '../src/methods/system-prompts.js'
+import {
+  DEFAULT_POC_CAPTURE, DEFAULT_POC_REVIEW, INSTRUCTION_KEYS, RESEARCH_DELTA_INSTRUCTION_KEYS, SCRATCH_CAPTURE, SEARCH_FOLLOW_UP_INSTRUCTION_KEYS, REPORT_SEVERITY_INSTRUCTION_KEYS, HANDOFF_PREFILLED_INSTRUCTION_KEYS,
+} from '../src/methods/system-prompts.js'
 import { executionRequestBody } from '../src/native-request.js'
 import { pocBundleDirectory, scratchBundleIssues, scratchBundlePath, scratchRetainedPath } from '../src/poc-handoff.js'
 import { renderTaskPrompt } from '../src/prompts.js'
@@ -87,7 +89,7 @@ describe('discovery PoC tests for the verifier (keepPocs)', () => {
   it('leaves a release without keepPocs unchanged', () => {
     expect(compileExperimentConfig({ ...document, keepPocs: false })).toEqual(compileExperimentConfig(document))
     expect(canonicalJson(plain)).not.toMatch(/scratchCapture|pocCapture|pocReview/)
-    expect(Object.keys(plain.prompts).toSorted()).toEqual([...INSTRUCTION_KEYS, ...RESEARCH_DELTA_INSTRUCTION_KEYS].toSorted())
+    expect(Object.keys(plain.prompts).toSorted()).toEqual([...INSTRUCTION_KEYS, ...RESEARCH_DELTA_INSTRUCTION_KEYS, ...SEARCH_FOLLOW_UP_INSTRUCTION_KEYS, ...REPORT_SEVERITY_INSTRUCTION_KEYS, ...HANDOFF_PREFILLED_INSTRUCTION_KEYS].toSorted())
     const unused = compile(document, { ...prompts, instructions: { pocCapture: 'x', pocReview: 'y' } }).definition
     expect(unused).toEqual(plain)
     for (const { task, stage } of entries(plain)) {

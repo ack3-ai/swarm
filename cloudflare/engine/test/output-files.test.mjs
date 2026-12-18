@@ -156,7 +156,7 @@ test('the runner scans outputs right after it collects them, before the submit c
   const listAt = runner.indexOf('const credentials = redactionCredentials(')
   const scanAt = runner.indexOf('const { files, hits: outputCredentials } = redactOutputCredentials(await collectAgentOutputFiles(request.expectedFiles), credentials)')
   assert.ok(listAt > -1 && scanAt > listAt)
-  assert.ok(runner.indexOf('runnerSubmitCheck(files, request.taskId)') > scanAt)
+  assert.ok(runner.indexOf('runnerSubmitCheck(files, request.taskId,') > scanAt)
   assert.ok(runner.indexOf('scratchEvidenceBundle(scratchCapture') > scanAt)
   assert.equal(runner.split('collectAgentOutputFiles(').length, 2)
   // Only an attempt with a hit carries the field, so every other result is unchanged.

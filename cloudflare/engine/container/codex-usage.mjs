@@ -54,10 +54,18 @@ export function codexUsage(stdout) {
   return { inputTokens, rawInputTokens, cachedInputTokens, outputTokens, actorId, cacheAccountingComplete }
 }
 
+// The stored login no longer works (a spent refresh token, signed out): the operator must upload a new one.
+const codexLoginFailures = [
+  [/\bunauthorized \((40[13])\)/i, () => 'AUTH'],
+  [/\brefresh token (?:was already used|has expired|is invalid|could not be refreshed)\b|\baccess token could not be refreshed\b/i,
+    () => 'AUTH'],
+]
+
 // Codex prints these after its own retries; the texts are its error messages (P2-06).
 const codexFailures = [
   [/\b(?:exceeded retry limit, last status:|unexpected status) (\d{3})\b/, status => status === 429 ? 'RATE_LIMIT'
-    : status >= 500 && status <= 599 ? 'SERVER' : `HTTP_${status}`],
+    : status >= 500 && status <= 599 ? 'SERVER' : status === 401 || status === 403 ? 'AUTH' : `HTTP_${status}`],
+  ...codexLoginFailures,
   [/^stream disconnected before completion\b|^stream closed before response\.completed\b/, () => 'STREAM_CLOSED'],
   [/^Error while reading the server response\b|^Connection failed\b/, () => 'TRANSPORT'],
   [/^request timed out\b/, () => 'TIMEOUT'],
@@ -68,19 +76,25 @@ const codexFailures = [
 /** Provider code and HTTP status of the last failed turn, for the receipt; null when the
  * last turn did not fail or its message names no provider or transport failure. */
 export function codexProviderFailure(stdout) {
-  let message = null
+  let message = null, loginError = null
   for (const line of stdout.split('\n')) {
     let event
     try { event = JSON.parse(line) } catch { continue }
     if (event?.type === 'turn.failed') message = typeof event.error?.message === 'string' ? event.error.message : ''
-    if (event?.type === 'turn.completed') message = null
+    // A login that no longer works can stop Codex before its first turn, with only an `error` event.
+    // Other `error` events are retries Codex reports on its way and say nothing on their own.
+    if (event?.type === 'error' && typeof event.message === 'string'
+      && codexLoginFailures.some(([pattern]) => pattern.test(event.message))) loginError = event.message
+    if (event?.type === 'turn.completed') message = loginError = null
   }
+  message ??= loginError
   if (message === null) return null
   for (const [pattern, code] of codexFailures) {
     const match = message.match(pattern)
     if (match === null) continue
-    const status = match[1] === undefined ? null : Number(match[1])
-    return { providerErrorCode: code(status), providerHttpStatus: status }
+    const providerErrorCode = code(match[1] === undefined ? null : Number(match[1]))
+    const status = match[1] === undefined ? (providerErrorCode === 'AUTH' ? 401 : null) : Number(match[1])
+    return { providerErrorCode, providerHttpStatus: status }
   }
   return null
 }

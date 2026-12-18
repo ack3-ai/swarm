@@ -4,9 +4,10 @@ const arrayIndexLike = /^(?:0|[1-9][0-9]*)$/
 
 /** Snapshots repeat evidence in artifacts, checkpoints and journal entries.
  * Share equal immutable strings while preserving independent JSON containers.
- * The pool belongs to this parse only; it never retains another audit's data. */
-export function parseStateJson<T>(content: string): T {
-  const strings = new Map<string, string>()
+ * The pool belongs to this parse, or to one caller reading several related
+ * objects (a command's dispatches repeat the same visible research); it never
+ * outlives that caller. */
+export function parseStateJson<T>(content: string, strings = new Map<string, string>()): T {
   return JSON.parse(content, (_key, value: unknown) => {
     if (typeof value !== 'string') return value
     const shared = strings.get(value)
@@ -42,4 +43,71 @@ export function copyState<T>(value: T, copies = new Map<object, unknown>(), stri
     else Object.defineProperty(copy, key, { value: entry, enumerable: true, writable: true, configurable: true })
   }
   return copy as T
+}
+
+/** Freeze shared, verified data in place so a reader that tries to change it fails at once
+ * instead of corrupting the copy other readers share. Returns the same value. */
+export function deepFreeze<T>(value: T): T {
+  const pending: unknown[] = [value]
+  while (pending.length > 0) {
+    const entry = pending.pop()
+    if (entry === null || typeof entry !== 'object' || Object.isFrozen(entry)) continue
+    Object.freeze(entry)
+    for (const key of Object.keys(entry)) pending.push((entry as Record<string, unknown>)[key])
+  }
+  return value
+}
+
+const strictUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+
+/** Stored UTF-8 JSON as text a large state can afford. One non-ASCII character makes a whole
+ * decoded string two bytes per character, doubling a multi-megabyte state's transient text. Every
+ * non-ASCII character can only stand inside a JSON string, where its \u escape parses to the same
+ * value, so such text is decoded as one-byte ASCII with those escapes. Invalid UTF-8 throws. */
+export function jsonTextFromBytes(bytes: Uint8Array): string {
+  const sequences: { at: number, length: number, escaped: string }[] = []
+  let size = bytes.length
+  for (let index = 0; index < bytes.length; index++) {
+    const lead = bytes[index]!
+    if (lead < 0x80) continue
+    const length = lead >= 0xc2 && lead <= 0xdf ? 2 : lead >= 0xe0 && lead <= 0xef ? 3 : lead >= 0xf0 && lead <= 0xf4 ? 4 : 0
+    // A backslash before it, an invalid lead, or mostly non-ASCII text: decode as stored.
+    if (length === 0 || bytes[index - 1] === 0x5c || (sequences.length + 1) * 12 > bytes.length) return strictUtf8.decode(bytes)
+    const character = strictUtf8.decode(bytes.subarray(index, index + length))
+    let escaped = ''
+    for (let unit = 0; unit < character.length; unit++) escaped += `\\u${character.charCodeAt(unit).toString(16).padStart(4, '0')}`
+    sequences.push({ at: index, length, escaped })
+    size += escaped.length - length
+    index += length - 1
+  }
+  if (sequences.length === 0) return strictUtf8.decode(bytes)
+  const ascii = new Uint8Array(size)
+  let from = 0, to = 0
+  for (const sequence of sequences) {
+    ascii.set(bytes.subarray(from, sequence.at), to)
+    to += sequence.at - from
+    for (let unit = 0; unit < sequence.escaped.length; unit++) ascii[to++] = sequence.escaped.charCodeAt(unit)
+    from = sequence.at + sequence.length
+  }
+  ascii.set(bytes.subarray(from), to)
+  return strictUtf8.decode(ascii)
+}
+
+/** A stored JSON object's digest over its exact bytes, and its text on demand (see jsonTextFromBytes).
+ * Objects without byte access (older doubles) keep the decoded-text path. */
+export async function readStoredJson(object: { text(): Promise<string>, arrayBuffer?: () => Promise<ArrayBuffer> }):
+  Promise<{ sha256: string, text: () => string }> {
+  if (typeof object.arrayBuffer !== 'function') {
+    const content = await object.text()
+    return { sha256: await digestHex(new TextEncoder().encode(content)), text: () => content }
+  }
+  const bytes = new Uint8Array(await object.arrayBuffer())
+  return { sha256: await digestHex(bytes), text: () => jsonTextFromBytes(bytes) }
+}
+
+async function digestHex(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))
+  let hex = ''
+  for (const byte of digest) hex += byte.toString(16).padStart(2, '0')
+  return hex
 }

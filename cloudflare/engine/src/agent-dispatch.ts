@@ -2,6 +2,7 @@ import { publishImmutableObject } from './immutable-object.js'
 import type { AgentRequest } from './contracts.js'
 import { canonicalJson, sha256 } from './canonical.js'
 import { assertExecutionAuthority } from './execution-authority.js'
+import { parseStateJson, readStoredJson } from './state-copy.js'
 import { PermanentRunFailure, TransientRunFailure } from './run-errors.js'
 
 /** Private execution evidence, not configuration or permission to launch. The
@@ -58,23 +59,26 @@ export class R2AgentDispatchStore {
   }
 
   /** Historical evidence remains readable after fencing or task completion. */
-  async get(runId: string, dispatchDigest: string): Promise<AgentDispatch | null> {
+  /** A request carries its visible research (megabytes per dispatch). Readers of several
+   * dispatches pass one string pool so that repeated research is held once. */
+  async get(runId: string, dispatchDigest: string, strings?: Map<string, string>): Promise<AgentDispatch | null> {
     const objectKey = key(runId, dispatchDigest)
-    let object: R2ObjectBody | null, content: string
+    let object: R2ObjectBody | null, stored: Awaited<ReturnType<typeof readStoredJson>>
     try {
       object = await this.bucket.get(objectKey)
       if (object === null) return null
-      content = await object.text()
+      stored = await readStoredJson(object)
     } catch (cause) { throw new TransientRunFailure('agent dispatch evidence read failed', { cause }) }
-    const objectSha256 = await sha256(content)
+    const objectSha256 = stored.sha256
     if (object.customMetadata?.runId !== runId || object.customMetadata?.dispatchDigest !== dispatchDigest
       || object.customMetadata?.objectSha256 !== objectSha256
       || object.checksums.toJSON().sha256 !== objectSha256) throw invalid()
     let value: AgentDispatch
-    try { value = JSON.parse(content) } catch { throw invalid() }
+    try { value = parseStateJson<AgentDispatch>(stored.text(), strings) } catch { throw invalid() }
     await validate(value, runId, dispatchDigest)
+    // The stored bytes are exactly this value's canonical JSON (digest, not a second full text).
     if (object.customMetadata?.nativeRequestDigest !== value.nativeRequestDigest
-      || canonicalJson(value) !== content) throw invalid()
+      || await sha256(value) !== objectSha256) throw invalid()
     return value
   }
 }

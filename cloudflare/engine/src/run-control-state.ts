@@ -21,7 +21,10 @@ export interface RunControlState {
   revision: number
   pauses: readonly RunCommandScope[]
   lastReceipt: RunControlReceipt
+  /** The operator's close of the discovery stage; absent until one applies, and never lifted. */
+  discoveryClose?: DiscoveryCloseRequest
 }
+export interface DiscoveryCloseRequest { stageId: string; commandId: string; revision: number }
 
 function normalized(scope: RunCommandScope): RunCommandScope {
   return scope.kind === 'tasks' ? { ...scope, taskIds: [...scope.taskIds].sort() } : deepClone(scope)
@@ -31,7 +34,8 @@ function pool(task: TaskDefinition): string | undefined {
 }
 export function taskInControlScope(scope: RunCommandScope, stageId: string, task: TaskDefinition): boolean {
   return scope.kind === 'audit' || (scope.kind === 'stage' && scope.stageId === stageId)
-    || (scope.kind === 'pool' && pool(task) === scope.poolId)
+    || (scope.kind === 'pool' && pool(task) === scope.poolId && (scope.fromWave === undefined
+      || (task.research !== undefined && task.research.wave >= scope.fromWave)))
     || (scope.kind === 'tasks' && scope.taskIds.includes(task.id))
 }
 export function admissionPaused(state: Pick<RunState, 'controls'>, stageId: string, tasks: readonly TaskDefinition[]): boolean {
@@ -43,14 +47,16 @@ export function admissionPaused(state: Pick<RunState, 'controls'>, stageId: stri
 export function assertControlScope(definition: ExperimentDefinition, scope: RunCommandScope): void {
   const tasks = definition.stages.flatMap(stage => stage.waves.flatMap(wave => wave.tasks))
   if ((scope.kind === 'stage' && !definition.stages.some(stage => stage.id === scope.stageId))
-    || (scope.kind === 'pool' && !tasks.some(task => pool(task) === scope.poolId))
+    || (scope.kind === 'pool' && !tasks.some(task => pool(task) === scope.poolId
+      && (scope.fromWave === undefined || (task.research !== undefined && task.research.wave >= scope.fromWave))))
     || (scope.kind === 'tasks' && scope.taskIds.some(id => !tasks.some(task => task.id === id)))) {
     throw new RunCommandRejected('scope-unavailable', 'command scope does not exist in the current release')
   }
 }
 
 export async function settledControlState(state: RunState, operation: RunOperation,
-  pauses: readonly RunCommandScope[], outcome: RunControlOutcome, now: string): Promise<RunControlState> {
+  pauses: readonly RunCommandScope[], outcome: RunControlOutcome, now: string,
+  discoveryClose: DiscoveryCloseRequest | undefined = state.controls?.discoveryClose): Promise<RunControlState> {
   const command = parseRunCommand(operation.command)
   if (operation.auditId !== state.rootRunId || operation.commandDigest !== await sha256(command)
     || operation.revision !== command.expectedRevision + 1 || operation.status !== 'applying'
@@ -64,11 +70,11 @@ export async function settledControlState(state: RunState, operation: RunOperati
   if (state.executionAuthority === undefined
     || !(state.status === 'running' || state.status === 'failed' && (command.action === 'cancel' || outcome.status === 'rejected'))
     || (state.controls?.revision ?? 0) !== command.expectedRevision) throw new Error('command cannot apply at this audit revision or lifecycle')
-  const result = { revision: operation.revision, pauses: deepClone(pauses), lastReceipt: {
+  const result: RunControlState = { revision: operation.revision, pauses: deepClone(pauses), lastReceipt: {
     auditId: state.rootRunId, executionId: state.runId, revision: operation.revision,
     commandId: command.id, commandDigest: operation.commandDigest,
     previousStateDigest: await sha256(state), pausesDigest: await sha256(pauses), settledAt: now, outcome: deepClone(outcome),
-  } }
+  }, ...(discoveryClose === undefined ? {} : { discoveryClose: deepClone(discoveryClose) }) }
   await assertControlTransition(state.controls, result, state, now)
   return result
 }
@@ -90,10 +96,28 @@ function noMatchingPauseMessage(pauses: readonly RunCommandScope[]): string {
 export async function applyAdmissionControl(definition: ExperimentDefinition, state: RunState,
   operation: RunOperation, now: string): Promise<RunControlState> {
   const command = parseRunCommand(operation.command)
-  if (command.action !== 'pause' && command.action !== 'continue') throw new TypeError('command requires its execution transition')
+  if (command.action !== 'pause' && command.action !== 'continue' && command.action !== 'close') {
+    throw new TypeError('command requires its execution transition')
+  }
   if (state.controls?.revision === operation.revision) return settledControlState(state, operation,
     state.controls.pauses, { status: 'applied' }, now)
   assertControlScope(definition, command.scope)
+  if (command.action === 'close') {
+    const stageId = command.scope.stageId
+    const stageIndex = definition.stages.findIndex(stage => stage.id === stageId)
+    if (definition.stages[stageIndex]?.kind !== 'discovery') {
+      throw new RunCommandRejected('close-discovery-only', 'close ends the discovery stage only')
+    }
+    if (state.cursor.stageIndex !== stageIndex || state.discoveryScheduler?.stageId !== stageId) {
+      throw new RunCommandRejected('stage-not-current', `discovery stage ${stageId} is not running`)
+    }
+    if (state.controls?.discoveryClose !== undefined) {
+      throw new RunCommandRejected('already-closing', `discovery is already closing (command ${state.controls.discoveryClose.commandId})`)
+    }
+    // Admitted work finishes; the closure itself is the discovery policy's decision (discovery-policy.ts).
+    return settledControlState(state, operation, state.controls?.pauses ?? [], { status: 'applied' }, now,
+      { stageId, commandId: command.id, revision: operation.revision })
+  }
   const scope = normalized(command.scope), key = canonicalJson(scope)
   const previous = state.controls?.pauses ?? []
   // Reconciliation settles this as a rejected receipt that keeps every pause (E18).
@@ -129,6 +153,12 @@ export async function assertRunControls(state: Pick<RunState, 'controls' | 'root
     return canonicalJson(scope)
   })
   if (new Set(keys).size !== keys.length) throw new Error('run control repeats a paused scope')
+  const close = controls.discoveryClose
+  if (close !== undefined && (close === null || typeof close !== 'object' || Object.keys(close).sort().join() !== 'commandId,revision,stageId'
+    || typeof close.stageId !== 'string' || typeof close.commandId !== 'string'
+    || !Number.isSafeInteger(close.revision) || close.revision < 1 || close.revision > controls.revision)) {
+    throw new Error('run control discovery close is invalid')
+  }
 }
 
 /** Shared live/replay invariant: a non-applied decision preserves every hold. */
@@ -141,6 +171,12 @@ export async function assertControlTransition(previous: RunControlState | undefi
   if (next.lastReceipt.outcome.status !== 'applied'
     && canonicalJson(next.pauses) !== canonicalJson(previous?.pauses ?? [])) {
     throw new Error('non-applied run control changed admission pauses')
+  }
+  // A close is never lifted, and only an applied decision at its own revision sets one.
+  const before = previous?.discoveryClose, after = next.discoveryClose
+  if (before !== undefined ? canonicalJson(before) !== canonicalJson(after)
+    : after !== undefined && (next.lastReceipt.outcome.status !== 'applied' || after.revision !== next.revision)) {
+    throw new Error('run control changed the discovery close out of order')
   }
 }
 

@@ -50,6 +50,9 @@ export class ExecutionReleases {
   }
 
   get importedSeed(): StageForkSeed | undefined { return this.seed === undefined ? undefined : copyState(this.seed) }
+  /** The imported seed itself, for read-only checks. Copying it per check duplicated a large
+   * fork's whole parent archive; callers that may change the seed use `importedSeed`. */
+  get importedSeedView(): Readonly<StageForkSeed> | undefined { return this.seed }
 
   get importedDiscoveryWaits() { return deepClone(this.seed?.discoveryWaits ?? []) }
 

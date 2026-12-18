@@ -8,15 +8,22 @@ import {
   acceptedScratchBundle, isScratchBundlePath, pocBundleDirectory, pocManifestTask, sameScratchLane, scratchRetained, scratchRetainedPath,
 } from './poc-handoff.js'
 import { isReconArtifact, RECON_FILES } from './recon.js'
+import { RECON_LEADS_FILE } from './steering-check.js'
+import { SYNTHESIS_SUMMARY_DIRECTORY, SYNTHESIS_SUMMARY_FILES } from './methods/system-prompts.js'
+import { COMPUTED_SEVERITY_PATH, computedSeverityMarkdown, verifiedOutcomes } from './computed-severity.js'
 
 export type AcceptedMountMode =
   | 'none'
   | 'research-frontier'
   | 'negative-review-packet-only'
   | 'full-frontier'
+  | 'synthesis-summary'
 
-export function acceptedMountMode(task: Pick<TaskDefinition, 'promptKind'>): AcceptedMountMode {
+export function acceptedMountMode(task: Pick<TaskDefinition, 'promptKind'> & Partial<Pick<TaskDefinition, 'visibility'>>): AcceptedMountMode {
   switch (task.promptKind) {
+    case 'coverage-challenge':
+      // coverageMode "gap-hunter": the only coverage task that sees earlier work, and only synthesis's summary of it.
+      return task.visibility === undefined || task.visibility === 'none' ? 'none' : 'synthesis-summary'
     case 'research':
       return 'research-frontier'
     case 'negative-review':
@@ -31,6 +38,10 @@ export function acceptedMountMode(task: Pick<TaskDefinition, 'promptKind'>): Acc
 }
 
 export const researchIndexPath = '/workspace/accepted/research-index.md'
+/** One line per accepted observation, by pool, next to the full index. */
+export const researchIndexShortPath = '/workspace/accepted/research-index-short.md'
+/** The searches accepted tasks recorded, with the lead each one served and what it concluded. */
+export const SEARCH_LOG_PATH = '/workspace/accepted/search-log.md'
 
 export function acceptedEvidencePath(artifact: Pick<ArtifactRecord, 'taskId'>, path: string): string {
   if (!/^[A-Za-z0-9._-]{1,120}$/.test(artifact.taskId)) {
@@ -81,6 +92,48 @@ export function researchPredecessor(
   return matches[0]!
 }
 
+const oneLine = (text: string, max: number) => {
+  const flat = text.replace(/\s+/g, ' ').trim()
+  return flat.length <= max ? flat : `${flat.slice(0, max - 1)}…`
+}
+
+/** One line per accepted research observation, grouped by pool, with its lead check when there is one. */
+export function researchIndexShort(artifacts: readonly ArtifactRecord[]): string {
+  const byPool = new Map<string, string[]>()
+  for (const artifact of acceptedResearch(artifacts)) {
+    const pool = artifact.taskId.match(/^pool-(.+)-wave-\d+-research-\d+$/)?.[1] ?? artifact.provider
+    const checks = new Map((artifact.protocol.research!.leadChecks ?? []).map(check => [check.observationId, check.conclusion]))
+    const lines = byPool.get(pool) ?? []
+    for (const observation of artifact.protocol.research!.observations) {
+      const check = checks.get(observation.id)
+      lines.push(`- ${observation.id} | ${artifact.waveId} | ${check === undefined ? 'reported' : `lead ${check}`} | ${oneLine(observation.statement, 160)}`)
+    }
+    byPool.set(pool, lines)
+  }
+  const sections = [...byPool.entries()].toSorted(([left], [right]) => left.localeCompare(right))
+    .map(([pool, lines]) => `## ${pool} (${lines.length})\n${lines.join('\n')}`)
+  return `# Accepted research, one line per observation\n\nEvery pool and area is listed, not only yours. `
+    + `Open a task's write-up through research-index.md when a line touches your code.\n\n${sections.join('\n\n')}\n`
+}
+
+/** The queries accepted tasks recorded, so later agents read them before searching again. Null when there are none. */
+export function searchLog(artifacts: readonly ArtifactRecord[]): string | null {
+  const lines: string[] = []
+  for (const artifact of artifacts.filter(record => record.status === 'accepted')) {
+    for (const query of artifact.protocol.recon?.researchQueries ?? []) {
+      lines.push(`- "${oneLine(query, 200)}" | ${artifact.taskId} | recon`)
+    }
+    for (const check of artifact.protocol.research?.leadChecks ?? []) {
+      for (const query of check.researchQueries ?? []) {
+        lines.push(`- "${oneLine(query, 200)}" | ${artifact.taskId} | ${check.observationId} ${check.conclusion}: ${oneLine(check.evidence, 160)}`)
+      }
+    }
+  }
+  if (lines.length === 0) return null
+  return `# Searches already made\n\nQueries that accepted tasks recorded, with the lead each one served and what it concluded. `
+    + `Read this before searching, and do not repeat a query or a near-repeat of one.\n\n${[...new Set(lines)].join('\n')}\n`
+}
+
 function researchIndex(artifacts: readonly ArtifactRecord[]): string {
   const entries = acceptedResearch(artifacts).map(artifact => {
     assertResearchLeadCustody(artifact)
@@ -95,7 +148,9 @@ function researchIndex(artifacts: readonly ArtifactRecord[]): string {
         `- Lead check ${check.observationId} | ${check.conclusion} | ${check.evidenceMethod} | untested: ${check.remainingUntestedConditions.join('; ') || 'none'} | ${check.evidence}`),
     ].join('\n')
   })
-  return `# Immutable accepted research index\n\n${entries.join('\n\n')}\n`
+  const pointer = entries.length === 0 ? '' : 'A one-line view of every pool\'s and area\'s observations is in '
+    + '[research-index-short.md](research-index-short.md); searches already made are in [search-log.md](search-log.md) when there are any.\n\n'
+  return `# Immutable accepted research index\n\n${pointer}${entries.join('\n\n')}\n`
 }
 
 interface AcceptedWorkspace {
@@ -125,6 +180,17 @@ export async function writeAccepted(
   await sandbox.exec('/usr/local/bin/ack3-reset-accepted', { timeout: 10_000 })
   const mode = acceptedMountMode(request.task)
   if (mode === 'none') return
+  if (mode === 'synthesis-summary') {
+    const synthesis = request.visibleArtifacts.filter(record => record.stageId === 'synthesis' && record.status === 'accepted')
+    if (synthesis.length !== 1) throw new PermanentRunFailure('the gap hunter needs exactly one accepted synthesis', 'integrity-failed')
+    const files = await store.read(synthesis[0]!)
+    await sandbox.mkdir(SYNTHESIS_SUMMARY_DIRECTORY, { recursive: true })
+    for (const name of SYNTHESIS_SUMMARY_FILES) {
+      if (typeof files[name] !== 'string') throw new PermanentRunFailure(`accepted synthesis file is missing: ${name}`, 'integrity-failed')
+      await sandbox.writeFile(`${SYNTHESIS_SUMMARY_DIRECTORY}/${name}`, files[name])
+    }
+    return
+  }
   if (mode === 'negative-review-packet-only') {
     const input = await createNegativeReviewInput(request.visibleArtifacts)
     const packet = canonicalJson(input)
@@ -149,6 +215,11 @@ export async function writeAccepted(
     for (const path of RECON_FILES) {
       if (typeof files[path] !== 'string') throw new PermanentRunFailure(`accepted recon file is missing: ${path}`, 'integrity-failed')
       await sandbox.writeFile(`/workspace/accepted/${path}`, files[path])
+    }
+    // reconLeads: the first leads, at /workspace/accepted/recon/leads.md like the notes.
+    if (record.files.includes(RECON_LEADS_FILE)) {
+      if (typeof files[RECON_LEADS_FILE] !== 'string') throw new PermanentRunFailure(`accepted recon file is missing: ${RECON_LEADS_FILE}`, 'integrity-failed')
+      await sandbox.writeFile(`/workspace/accepted/${RECON_LEADS_FILE}`, files[RECON_LEADS_FILE])
     }
   }
   const artifacts = mode === 'research-frontier' ? acceptedResearch(request.visibleArtifacts) : request.visibleArtifacts
@@ -200,7 +271,12 @@ export async function writeAccepted(
       await sandbox.writeFile(promptDestination, content)
     }
   }
-  await sandbox.writeFile(researchIndexPath, researchIndex(artifacts))
+  // Full-frontier mounts write the same index twice; build it once (it can be megabytes).
+  const index = researchIndex(artifacts)
+  await sandbox.writeFile(researchIndexPath, index)
+  if (acceptedResearch(artifacts).length > 0) await sandbox.writeFile(researchIndexShortPath, researchIndexShort(artifacts))
+  const searches = searchLog(request.visibleArtifacts)
+  if (searches !== null) await sandbox.writeFile(SEARCH_LOG_PATH, searches)
   if (capture !== undefined) {
     await sandbox.writeFile(scratchRetainedPath, scratchRetained(capture.laneScratchPath, [...retained.values()]))
     await trustedExec(sandbox, `chown 0:0 ${scratchRetainedPath} && chmod 0600 ${scratchRetainedPath}`,
@@ -211,9 +287,14 @@ export async function writeAccepted(
     await trustedExec(sandbox, 'node /usr/local/bin/ack3-mount-tests', 'discovery PoC test mount failed')
   }
   if (mode === 'research-frontier') return
-  await sandbox.writeFile('/workspace/accepted/accepted-artifacts.json', canonicalJson(request.visibleArtifacts))
-  await sandbox.writeFile('/workspace/results/research-index.md', researchIndex(request.visibleArtifacts))
-  await sandbox.writeFile('/workspace/results/accepted-artifacts.json', canonicalJson(request.visibleArtifacts))
+  // computedSeverity: the table the reporter must use, from the accepted verification facts.
+  if (request.task.promptKind === 'reporting' && request.task.computedSeverity === true) {
+    await sandbox.writeFile(COMPUTED_SEVERITY_PATH, computedSeverityMarkdown(verifiedOutcomes(request.visibleArtifacts)))
+  }
+  const accepted = canonicalJson(request.visibleArtifacts)
+  await sandbox.writeFile('/workspace/accepted/accepted-artifacts.json', accepted)
+  await sandbox.writeFile('/workspace/results/research-index.md', artifacts === request.visibleArtifacts ? index : researchIndex(request.visibleArtifacts))
+  await sandbox.writeFile('/workspace/results/accepted-artifacts.json', accepted)
 }
 
 export function discoveryResearchPromptPath(

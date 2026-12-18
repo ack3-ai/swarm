@@ -7,7 +7,8 @@ import { assertRuntimeRelease } from './runtime-release.js'
 export type RunCommandScope =
   | { kind: 'audit' }
   | { kind: 'stage'; stageId: string }
-  | { kind: 'pool'; poolId: string }
+  /** With fromWave, only the pool's discovery waves from that wave on (zero-based): "stop after N waves". */
+  | { kind: 'pool'; poolId: string; fromWave?: number }
   | { kind: 'tasks'; taskIds: readonly string[] }
 
 /** Restart boundary only; execution settings stay in the referenced manifest. */
@@ -29,6 +30,8 @@ interface CommandIdentity {
 
 export type RunCommand = CommandIdentity & (
   | { action: 'pause' | 'continue'; scope: RunCommandScope }
+  /** End the discovery stage now: admitted work finishes, nothing new starts, then the next stage runs. */
+  | { action: 'close'; scope: { kind: 'stage'; stageId: string } }
   | { action: 'cancel'; scope: { kind: 'audit' } }
   | ({ action: 'fork'; source: SavedStateReference; releaseDigest: string; runtimeRelease: RuntimeRelease } & ForkBoundary)
 )
@@ -82,7 +85,11 @@ function scope(value: unknown): void {
   switch (value.kind) {
     case 'audit': keys(value, ['kind']); return
     case 'stage': keys(value, ['kind', 'stageId']); assertControlId(value.stageId, 'stage id'); return
-    case 'pool': keys(value, ['kind', 'poolId']); assertControlId(value.poolId, 'pool id'); return
+    case 'pool':
+      keys(value, ['kind', 'poolId'], ['fromWave']); assertControlId(value.poolId, 'pool id')
+      if (Object.hasOwn(value, 'fromWave') && (!Number.isSafeInteger(value.fromWave)
+        || Number(value.fromWave) < 1 || Number(value.fromWave) > 10_000)) throw new TypeError('fromWave must be a whole number from 1')
+      return
     case 'tasks':
       keys(value, ['kind', 'taskIds'])
       if (!Array.isArray(value.taskIds) || value.taskIds.length === 0 || value.taskIds.length > 256
@@ -104,8 +111,11 @@ export function parseRunCommand(value: unknown): RunCommand {
     throw new TypeError('command reason is required and must fit 2000 characters')
   }
   switch (value.action) {
-    case 'pause': case 'continue': case 'cancel':
+    case 'pause': case 'continue': case 'cancel': case 'close':
       keys(value, [...common, 'scope']); scope(value.scope)
+      if (value.action === 'close' && (value.scope as RunCommandScope).kind !== 'stage') {
+        throw new TypeError('close takes the discovery stage as its scope')
+      }
       if (value.action === 'cancel' && (value.scope as RunCommandScope).kind !== 'audit') {
         throw new RunCommandRejected('immutable-continuation-required',
           'adjustments require a quiescent fork with the ordinary manifest')

@@ -7,7 +7,11 @@ import type {
 } from './agent-sandbox-client.js'
 import { assertWorkspaceMutationOwner, birthMutationOwner, mutationSandboxName,
   type WorkspaceMutationOwner } from './workspace-mutation-owner.js'
-import { containerCapacity } from './container-resource-diagnostics.js'
+import { assertContainerSize, containerCapacity } from './container-resource-diagnostics.js'
+import { BUILD_SNAPSHOT_MARKER_PATH } from './contracts.js'
+
+/** How long a restored container may take to answer its first command. */
+const snapshotProbeTimeoutMs = 120_000
 import { assertSandboxPendingMutation as assertPendingMutation, assertSandboxStopReceipt } from './agent-sandbox-client.js'
 import { canonicalJson, deepClone, sha256 } from './canonical.js'
 import { agentLogObservationScript, assertLogObservationInput, parseLogObservation,
@@ -263,7 +267,13 @@ export class AgentSandbox extends DurableObject<Env> {
       await this.authorizeMutationCaller(owner)
       await this.mutation('settings', async () => {
         const settings = await this.applySettings({})
-        if (!settings.keepAlive || this.ctx.container?.running !== true) return
+        // Nothing to keep alive: stop waking. applySettings re-arms the alarm when keep-alive is on and
+        // none is set (true inside a firing alarm), so without this a sandbox with no container woke every
+        // interval forever. Any later start or settings change arms it again.
+        if (!settings.keepAlive || this.ctx.container?.running !== true) {
+          await this.ctx.storage.deleteAlarm()
+          return
+        }
         await this.applyInactivityTimeout()
         if (this.revokedBy === null) await this.ctx.storage.setAlarm(Date.now() + keepAliveIntervalMs(settings.inactivityTimeoutMs))
       }, undefined, owner)
@@ -555,21 +565,62 @@ export class AgentSandbox extends DurableObject<Env> {
     if (!container.running) {
       const image = container.images.sandbox
       if (image === undefined) throw new Error('the container image "sandbox" is not configured')
-      await this.mutation('container-start', () => {
+      const size = settings.instance ?? containerCapacity
+      assertContainerSize({ vcpu: size.vcpu, memoryMiB: size.memoryMiB, diskMB: size.diskMB }, 'sandbox instance')
+      const snapshot = settings.snapshot !== undefined && !this.failedSnapshots.has(settings.snapshot.id) ? settings.snapshot : undefined
+      await this.mutation('container-start', async () => {
         if (container.running) return
-        container.start({
-          image,
-          instance: { vcpu: containerCapacity.vcpu, memoryMib: containerCapacity.memoryMiB, diskMb: containerCapacity.diskMB },
+        const options = {
+          instance: { vcpu: size.vcpu, memoryMib: size.memoryMiB, diskMb: size.diskMB },
           enableInternet: true,
           entrypoint: ['sleep', 'infinity'],
           labels: containerLabels(settings.labels),
-        })
+        }
+        if (snapshot !== undefined && await this.startFromSnapshot(container, snapshot.id, options)) return
+        container.start({ ...options, image })
       }, undefined, settings.mutationOwner)
       this.environment = undefined
       this.appliedTimeoutMs = undefined
     }
     await this.mutation('settings', () => this.applyInactivityTimeout(), undefined, settings.mutationOwner)
     return container
+  }
+
+  /** Snapshots that did not come up in this object; they are not tried again. */
+  private readonly failedSnapshots = new Set<string>()
+
+  /** Start from the run's build snapshot. False (and the container stopped) when it does not come up with its marker. */
+  private async startFromSnapshot(container: Container, id: string,
+    options: Omit<ContainerStartupOptions, 'image' | 'containerSnapshot'>): Promise<boolean> {
+    try {
+      container.start({ ...options, containerSnapshot: { id } })
+      const probe = await (await container.exec(['test', '-f', BUILD_SNAPSHOT_MARKER_PATH],
+        { cwd: '/', signal: AbortSignal.timeout(snapshotProbeTimeoutMs) })).output()
+      if (probe.exitCode !== 0) throw new Error(`build snapshot marker is missing (exit ${probe.exitCode})`)
+      console.log(canonicalJson({ schemaVersion: 1, kind: 'agent-sandbox-lifecycle', event: 'build-snapshot-restored', snapshotId: id }))
+      return true
+    } catch (error) {
+      this.failedSnapshots.add(id)
+      console.log(canonicalJson({ schemaVersion: 1, kind: 'agent-sandbox-lifecycle', event: 'build-snapshot-restore-failed',
+        snapshotId: id, error: String(error).slice(0, 300) }))
+      if (container.running) {
+        try { await container.destroy() } catch { /* The image start below reports a container that is still up. */ }
+      }
+      return false
+    }
+  }
+
+  /** Snapshot the running container's root filesystem. Mutating: it pauses no process but must not race a start. */
+  async snapshot(settings: AgentSandboxSettings, name: string): Promise<{ id: string, size: number }> {
+    settings = deepClone(settings)
+    if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(name)) throw new TypeError('snapshot name is invalid')
+    const container = await this.ready(settings)
+    this.assertCommandAllowed(false)
+    const handle = await this.mutation('command', () => container.snapshotContainer({ name }), undefined, settings.mutationOwner)
+    if (typeof handle?.id !== 'string' || handle.id === '' || !Number.isFinite(handle.size)) {
+      throw new Error('container snapshot handle is invalid')
+    }
+    return { id: handle.id, size: handle.size }
   }
 
   // Commands inherit only PATH from the container. Give them the main

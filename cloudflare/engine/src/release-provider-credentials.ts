@@ -1,9 +1,14 @@
-import { modelHeaderCredentialNames, validClaudeAccounts } from '../container/reasoning-config.mjs'
+import { advisorCredentialBindings, modelHeaderCredentialNames, validAdvisorCredential, validClaudeAccounts } from '../container/reasoning-config.mjs'
 import type { ExperimentDefinition, TaskDefinition } from './contracts.js'
 import type { Env } from './env.js'
 import { taskBackend } from './provider-identity.js'
 import { PermanentRunFailure, TransientRunFailure } from './run-errors.js'
 import { claudeAccountBindings, subscriptionCredentialSource, codexWorkspaceId } from './subscription-credentials.js'
+
+/** The advisor's bindings, in use order (Claude accounts, a DSH key and its header keys, or a Codex login); none without an advisor. */
+export function advisorCredentialNames(task: Pick<TaskDefinition, 'advisor'>): string[] {
+  return advisorCredentialBindings(task.advisor)
+}
 
 /** Runtime secrets may be direct Worker secrets or official Secrets Store bindings. */
 export async function resolveCredentialBinding(env: Record<string, unknown>, name: string): Promise<string | null> {
@@ -32,6 +37,12 @@ export async function assertReleaseProviderCredentials(
   }
   const present = async (name: string): Promise<boolean> => (await read(name)) !== null
   for (const task of tasks) {
+    // An advisor's bindings are checked like a pool's of the same backend, so a question never finds a missing one.
+    for (const name of advisorCredentialNames(task)) {
+      if (!validAdvisorCredential(task.advisor, name, await read(name))) {
+        throw new PermanentRunFailure(`advisor credential ${name} is missing or invalid`, 'missing-credentials')
+      }
+    }
     if (taskBackend(task) === 'codex') {
       const source = subscriptionCredentialSource(task)!
       const auth = await read(source)

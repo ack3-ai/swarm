@@ -16,7 +16,9 @@ export function credentialValues(env) {
       && value.length >= MIN_SECRET_LENGTH
       && (/^(?:TARGET_)/i.test(name) || /(?:AUTH|CREDENTIAL|KEY|PASSWORD|SECRET|TOKEN)/i.test(name))
     ))
-    .map(([name, value]) => ({ name, value }))
+    // A Codex login binding (an advisor's) is JSON: its tokens are listed one by one too, as the Worker does.
+    .flatMap(([name, value]) => [{ name, value }, ...(/_AUTH_JSON$/.test(name)
+      ? credentialsFromJson(value, name.slice(0, -'_JSON'.length)) : [])])
     .sort((left, right) => right.value.length - left.value.length || compareText(left.name, right.name))
     .filter((item, index, values) => values.findIndex(candidate => candidate.value === item.value) === index)
 }

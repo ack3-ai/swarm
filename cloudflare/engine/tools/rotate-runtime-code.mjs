@@ -159,7 +159,10 @@ export async function rotateRuntimeCode({ intentFile, expectedCommit, expectedIm
     const script = `https://api.cloudflare.com/client/v4/accounts/${account}/workers/scripts/${service}`
     const settingsResponse = await requestJson(`${script}/settings`, cloudflareToken)
     assert(settingsResponse.success && settingsResponse.result)
-    const settings = settingsResponse.result
+    // A rotation publishes a new identity: never carry an emergency identity hotfix forward
+    // (tools/hotfix-runtime-identity.mjs); the new version must report its own id.
+    const settings = { ...settingsResponse.result,
+      bindings: settingsResponse.result.bindings.filter(item => item.name !== 'ACK3_HOTFIX_REPORTED_VERSION_ID') }
     const declared = JSON.parse(settings.bindings.find(item => item.name === 'RUNTIME_RELEASE_JSON')?.text)
     for (const field of ['id', 'workerService', 'workflowName', 'containerImageDigest']) {
       assert.equal(declared[field], locked.runtimeRelease[field], `slot binding changed: ${field}`)
