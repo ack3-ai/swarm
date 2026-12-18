@@ -48,7 +48,7 @@ export async function rootExecutionMachine(payload: Readonly<AuditWorkflowPayloa
   initialState?: RunState | null): Promise<RunMachine> {
   const { release, existing } = await executionOrigin(payload, store, initialState)
   if (existing !== null) return RunMachine.fromState(release.body.definition, existing,
-    digest => store.getRelease(digest), store.executionSources())
+    digest => store.getRelease(digest), store.executionSources({ shared: true }))
   const authority = await store.activateRootExecution(payload.runId, payload.runtimeRelease, payload)
   return RunMachine.create(release.body.definition, release.digest, payload.runId,
     new Date().toISOString(), payload.runtimeRelease, authority)
@@ -96,7 +96,7 @@ export async function bootstrapExecution(payload: Readonly<AuditWorkflowPayload>
   await store.assertSavedWorkCustody(machine.view())
   try {
     resolveTargetEnvironment(machine.definition.target.runtime.environmentBindings, env)
-    await assertRemainingProviderCredentials(machine.definition, machine.view(), env, machine.importedSeed)
+    await assertRemainingProviderCredentials(machine.definition, machine.view(), env, machine.importedSeedView)
   } catch (error) {
     if (!(error instanceof PermanentRunFailure)) throw error
     await machine.fail(error.message)

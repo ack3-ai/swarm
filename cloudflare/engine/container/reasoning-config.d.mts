@@ -20,4 +20,12 @@ export function renderDshReasoningPatch(input: ReasoningInput & {
 
 export function validCodexAccessProgram(backend: string | undefined, program: unknown): boolean
 export function validClaudeAccounts(names: unknown): names is readonly string[]
+export const ADVISOR_POLICY_KEYS: readonly string[]
+export function validAdvisorPolicy(policy: unknown): policy is import('../src/contracts.js').AdvisorPolicy
+export function advisorPolicyIssue(policy: unknown): string | undefined
+export const ADVISOR_BACKENDS: readonly string[]
+export function advisorCredentialBindings(policy: import('../src/contracts.js').AdvisorPolicy | undefined): string[]
+export function validAdvisorCredential(policy: import('../src/contracts.js').AdvisorPolicy | undefined, name: string, value: unknown): boolean
+export function codexLoginAccountId(auth: string): string | null
+export function advisorAppliesToResearch(policy: { fromWave?: number; lanes?: number }, wave: number, lane: number): boolean
 export function modelHeaderCredentialNames(connection?: ModelConnection): string[]

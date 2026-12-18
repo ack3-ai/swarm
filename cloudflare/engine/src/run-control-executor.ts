@@ -4,7 +4,7 @@ import { deliverStageFork } from './stage-fork-delivery.js'
 import { currentExecutionWorkspaceTasks } from './owned-execution-workspaces.js'
 import { executionWorkflowPayload } from './root-execution.js'
 import { canonicalJson, sha256 } from './canonical.js'
-import { CloudflareRunStore, stateWriter } from './cloudflare-storage.js'
+import { CloudflareRunStore, stateWriter, type RunStoreOptions } from './cloudflare-storage.js'
 import { CommandCustodyCollector } from './command-custody.js'
 import type { RunState } from './contracts.js'
 import type { Env } from './env.js'
@@ -39,7 +39,9 @@ export async function settleCancelledExecution(state: RunState, env: Env) {
 const terminal = (operation: RunOperation) => ['applied', 'rejected', 'failed'].includes(operation.status)
 const needsCleanup = (operation: RunOperation) => operation.command.action === 'cancel' && operation.status === 'applied'
 
-async function deliveryOwner(marker: ExecutionControlDeliveryMarker, store: CloudflareRunStore, index: D1Database) {
+async function deliveryOwner<S extends Omit<RunState, 'checkpoints'> = RunState>(marker: ExecutionControlDeliveryMarker,
+  store: CloudflareRunStore, index: D1Database,
+  load: (runId: string) => Promise<S> = runId => store.getState(runId) as unknown as Promise<S>) {
   const authority = await new ExecutionAuthorityStore(index).current(marker.auditId)
   if (authority === null) throw new Error('command delivery owner is missing')
   const operation = await new RunCommandJournal(index, marker.auditId).get(marker.commandId)
@@ -51,7 +53,7 @@ async function deliveryOwner(marker: ExecutionControlDeliveryMarker, store: Clou
     || operation.source !== undefined && canonicalJson(operation.source.authority) !== canonicalJson(authority)) {
     throw new Error('command delivery cannot change execution owner or decision')
   }
-  const state = await store.getState(authority.executionId), route = await store.runRuntime(state.runId)
+  const state = await load(authority.executionId), route = await store.runRuntime(state.runId)
   if (state.rootRunId !== marker.auditId || state.experimentId !== marker.experimentId
     || canonicalJson(state.executionAuthority) !== canonicalJson(authority)
     || state.runtimeRelease === undefined || route === null || !sameRuntimeRelease(route, state.runtimeRelease)
@@ -61,7 +63,7 @@ async function deliveryOwner(marker: ExecutionControlDeliveryMarker, store: Clou
 
 async function reconcileStoredControls(state: RunState, env: Env, store: CloudflareRunStore): Promise<RunState> {
   const release = await store.getRelease(state.releaseDigest)
-  const machine = await RunMachine.fromState(release.body.definition, state, digest => store.getRelease(digest), store.executionSources())
+  const machine = await RunMachine.fromState(release.body.definition, state, digest => store.getRelease(digest), store.executionSources({ shared: true }))
   await reconcileRunControls({ machine, journal: new RunCommandJournal(env.INDEX, state.rootRunId),
     persist: await stateWriter(store, state), native: new CommandCustodyCollector(env) })
   return machine.snapshot()
@@ -92,7 +94,8 @@ export async function reconcileDeliveredRunControl(value: unknown, env: Env): Pr
   if ('kind' in value) return { markerDigest: await sha256(value), settled: await deliverStageFork(value, env) }
   const marker = value, local = localRuntimeRelease(env)
   const store = new CloudflareRunStore(env.PACKAGES, env.ARTIFACTS, env.INDEX)
-  const { state, runtime, authority, operation } = await deliveryOwner(marker, store, env.INDEX)
+  // Read-only here: the machine and the writer copy or digest it.
+  const { state, runtime, authority, operation } = await deliveryOwner(marker, store, env.INDEX, runId => store.getState(runId, { shared: true }))
   if (!sameRuntimeRelease(runtime, local)) throw new Error('command delivery runtime identity differs')
   if (!['pause', 'continue', 'cancel'].includes(operation.command.action)) {
     throw new Error('command execution belongs to its historical app version')
@@ -134,10 +137,11 @@ export async function reconcileDeliveredRunControl(value: unknown, env: Env): Pr
 
 /** Resolve only the pinned owner; an unavailable/replaced runtime stays pending.
  * An empty journal read is not evidence that a delayed admission failed. */
-export async function deliverRunControl(marker: RunControlDeliveryMarker, env: Env): Promise<boolean> {
+export async function deliverRunControl(marker: RunControlDeliveryMarker, env: Env,
+  options: RunStoreOptions = {}): Promise<boolean> {
   assertRunControlDelivery(marker)
   if ('kind' in marker) return deliverStageFork(marker, env)
-  const store = new CloudflareRunStore(env.PACKAGES, env.ARTIFACTS, env.INDEX)
+  const store = new CloudflareRunStore(env.PACKAGES, env.ARTIFACTS, env.INDEX, options)
   await store.ensureSchema()
   const journal = new RunCommandJournal(env.INDEX, marker.auditId)
   const operation = await journal.get(marker.commandId)
@@ -145,7 +149,12 @@ export async function deliverRunControl(marker: RunControlDeliveryMarker, env: E
   // Another immutable decision owns this ID: this marked admission cannot win.
   if (operation.commandDigest !== marker.commandDigest) return true
   if (terminal(operation) && !needsCleanup(operation)) return true
-  const { runtime } = await deliveryOwner(marker, store, env.INDEX)
+  // Forwarding needs only the owner and its runtime: read the state without rebuilding its checkpoints.
+  const { runtime } = await deliveryOwner(marker, store, env.INDEX, async runId => {
+    const summary = await store.getStateSummaryIfPresent(runId)
+    if (summary === null) throw new Error(`run state is missing: ${runId}`)
+    return summary.state
+  })
   if (env.ENGINE_ROLE === 'runtime') return (await reconcileDeliveredRunControl(marker, env)).settled
   if (env.ENGINE_ROLE !== 'front-door') throw new Error('command delivery engine role is invalid')
   const response = await new RuntimeRouter(env).fetch(runtime, '/internal/runtime/audit-controls/reconcile', {

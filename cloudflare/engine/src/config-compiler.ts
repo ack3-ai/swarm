@@ -1,5 +1,6 @@
 import type { ReleasePackageBody } from './contracts.js'
 import { compileSecurityAuditV1 } from './methods/security-audit-v1.js'
+import { ADVISOR_POLICY_KEYS } from '../container/reasoning-config.mjs'
 
 const manifestKeys = [
   'configVersion',
@@ -8,6 +9,14 @@ const manifestKeys = [
   'limits',
   'maxDiscoveryWaves',
   'stopOnSaturation',
+  'saturationCounts',
+  'waveZeroBarrier',
+  'discoveryLimitAction',
+  'researchTimeBudgetMinutes',
+  'negativeReviewTimeBudgetMinutes',
+  'verificationTimeBudgetMinutes',
+  'verificationTopReferences',
+  'computedSeverity',
   'researchPlan',
   'modelPools',
   'stageModelPools',
@@ -16,9 +25,13 @@ const manifestKeys = [
   'promptFile',
   'scopeFile',
   'keepPocs',
+  'reconLeads',
+  'coverageMode',
   'submitCheck',
   'forceSearch',
   'forceSearchStages',
+  'forceSearchWaves',
+  'searchLimits',
   'nativeSearch',
   'objective',
   'target',
@@ -36,8 +49,10 @@ function rejectUnknownKeys(value: Record<string, unknown>, allowed: readonly str
   if (unknown.length > 0) throw new TypeError(`${path} has unknown keys: ${unknown.join(', ')}`)
 }
 
-/** `scopeContents` is the text of the manifest's `scopeFile`, read by the caller like the prompt file. */
-export function compileExperimentConfig(value: unknown, promptContents: unknown, scopeContents?: unknown): ReleasePackageBody {
+/** `scopeContents` is the text of the manifest's `scopeFile`, read by the caller like the prompt file;
+ * `poolPromptContents` holds each pool's `promptFile` JSON by pool ID. */
+export function compileExperimentConfig(value: unknown, promptContents: unknown, scopeContents?: unknown,
+  poolPromptContents?: Readonly<Record<string, unknown>>): ReleasePackageBody {
   object(value)
   rejectUnknownKeys(value, manifestKeys, 'audit manifest')
   if (value.kind !== 'ack3-audit' || value.configVersion !== 2) {
@@ -49,8 +64,13 @@ export function compileExperimentConfig(value: unknown, promptContents: unknown,
   if (value.environment !== undefined) {
     object(value.environment)
     rejectUnknownKeys(value.environment, [
-      'image', 'environmentBindings', 'preflightCommands', 'workspacePreparation', 'buildRequired', 'commandTimeoutMinutes',
+      'image', 'environmentBindings', 'preflightCommands', 'workspacePreparation', 'buildRequired', 'commandTimeoutMinutes', 'container',
+      'buildSnapshot',
     ], 'audit manifest environment')
+    if (value.environment.buildSnapshot !== undefined) {
+      object(value.environment.buildSnapshot)
+      rejectUnknownKeys(value.environment.buildSnapshot, ['commands', 'timeoutMinutes'], 'audit manifest environment.buildSnapshot')
+    }
     if (value.target.environment !== undefined || value.target.runtime !== undefined) {
       throw new TypeError('audit manifest environment must not be combined with legacy target environment/runtime')
     }
@@ -61,7 +81,7 @@ export function compileExperimentConfig(value: unknown, promptContents: unknown,
   object(runtime)
   rejectUnknownKeys(runtime, [
     'environmentBindings', 'preflightCommands', 'workspacePreparation',
-    ...(value.environment === undefined ? [] : ['image', 'buildRequired', 'commandTimeoutMinutes']),
+    ...(value.environment === undefined ? [] : ['image', 'buildRequired', 'commandTimeoutMinutes', 'container', 'buildSnapshot']),
   ], value.environment === undefined ? 'audit manifest target.runtime' : 'audit manifest environment')
   object(value.limits)
   rejectUnknownKeys(value.limits, [
@@ -81,8 +101,13 @@ export function compileExperimentConfig(value: unknown, promptContents: unknown,
     object(pool)
     rejectUnknownKeys(pool, [
       'id', 'backend', 'provider', 'connection', 'model', 'cyberAccessProgram', 'reasoningEffort', 'thinking', 'subagents', 'credentialSource',
-      'fallbackCredentialSources', 'agents', 'required',
+      'fallbackCredentialSources', 'advisor', 'agents', 'required', 'promptFile', 'lenses', 'lensWaves', 'waves', 'waitFor', 'steering',
     ], `audit manifest modelPools[${index}]`)
+    if (pool.advisor !== undefined) {
+      object(pool.advisor)
+      rejectUnknownKeys(pool.advisor, ADVISOR_POLICY_KEYS,
+        `audit manifest modelPools[${index}].advisor`)
+    }
     if (pool.connection !== undefined) {
       object(pool.connection)
       rejectUnknownKeys(pool.connection, ['baseUrl', 'apiKeyEnv', 'headersEnv', 'usageWindowWait', 'contextWindow', 'maxTokens', 'costRates'], `audit manifest modelPools[${index}].connection`)
@@ -110,5 +135,5 @@ export function compileExperimentConfig(value: unknown, promptContents: unknown,
   rejectUnknownKeys(stageModelPools, [
     'recon', 'synthesis', 'coverage', 'negative-review', 'verification', 'reporting',
   ], 'audit manifest stageModelPools')
-  return compileSecurityAuditV1({ ...value, stageModelPools }, promptContents, scopeContents)
+  return compileSecurityAuditV1({ ...value, stageModelPools }, promptContents, scopeContents, poolPromptContents)
 }

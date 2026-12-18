@@ -670,6 +670,21 @@ describe('agent sandbox', () => {
     expect(alarm()).toBeNull()
   })
 
+  it('stops waking when keep-alive is on but no container is running', async () => {
+    const { sandbox, container, values, storage, alarm } = harness()
+    await sandbox.exec({ keepAlive: true }, 'true')
+    container.running = false
+    // A firing alarm is no longer pending while its handler runs.
+    await storage.deleteAlarm()
+    await sandbox.alarm()
+    expect(values.get('settings')).toMatchObject({ keepAlive: true })
+    expect(alarm()).toBeNull()
+    // The next use arms it again.
+    container.running = true
+    await sandbox.configure({ keepAlive: true })
+    expect(alarm()).not.toBeNull()
+  })
+
   it('applies keep-alive without starting a stopped container', async () => {
     const { sandbox, container } = harness()
     await sandbox.configure({ keepAlive: false })
@@ -1062,4 +1077,50 @@ it('cleans an admitted covered lane without creating a container', async () => {
     .resolves.toMatchObject({ status: 'destroyed' })
   expect(h.container.start).not.toHaveBeenCalled()
   expect(h.container.destroy).not.toHaveBeenCalled()
+})
+
+describe('build snapshot start', () => {
+  const size = { vcpu: 1, memoryMib: 8_192, diskMb: 6_000 }
+
+  it('starts a new container from the run snapshot when its marker is there', async () => {
+    const h = harness()
+    await h.sandbox.exec({ snapshot: { id: 'snap-1' } }, 'true')
+    expect(h.container.start).toHaveBeenCalledOnce()
+    expect(h.container.start).toHaveBeenCalledWith({ containerSnapshot: { id: 'snap-1' }, instance: size, enableInternet: true,
+      entrypoint: ['sleep', 'infinity'], labels: {} })
+    expect(h.calls.some(call => call.argv.join(' ') === 'test -f /workspace/private/build-snapshot.json')).toBe(true)
+    expect(h.container.destroy).not.toHaveBeenCalled()
+  })
+
+  it('falls back to the image when the restored container lacks its marker, and does not try that snapshot again', async () => {
+    const h = harness(argv => argv[0] === 'test' && argv[2] === '/workspace/private/build-snapshot.json' ? { exitCode: 1 } : {})
+    await h.sandbox.exec({ snapshot: { id: 'snap-2' } }, 'true')
+    expect(h.container.start).toHaveBeenCalledTimes(2)
+    expect((h.container.start.mock.calls as unknown[][])[1]).toEqual([{ image, instance: size, enableInternet: true,
+      entrypoint: ['sleep', 'infinity'], labels: {} }])
+    expect(h.container.destroy).toHaveBeenCalledOnce()
+    h.container.running = false
+    await h.sandbox.exec({ snapshot: { id: 'snap-2' } }, 'true')
+    expect(h.container.start).toHaveBeenCalledTimes(3)
+    expect((h.container.start.mock.calls as unknown[][])[2]![0]).toHaveProperty('image', image)
+  })
+
+  it('falls back to the image when the snapshot start throws', async () => {
+    const h = harness()
+    h.container.start.mockImplementationOnce(() => { throw new Error('snapshot expired') })
+    await h.sandbox.exec({ snapshot: { id: 'snap-3' } }, 'true')
+    expect(h.container.start).toHaveBeenCalledTimes(2)
+    expect((h.container.start.mock.calls as unknown[][])[1]![0]).toHaveProperty('image', image)
+  })
+
+  it('snapshots the running container and checks the handle and name', async () => {
+    const h = harness()
+    const snapshotContainer = vi.fn(async (_options: { name: string }) => ({ id: 'snap-new', size: 42 }))
+    Object.assign(h.container, { snapshotContainer })
+    await expect(h.sandbox.snapshot({}, 'build-run-1')).resolves.toEqual({ id: 'snap-new', size: 42 })
+    expect(snapshotContainer).toHaveBeenCalledWith({ name: 'build-run-1' })
+    await expect(h.sandbox.snapshot({}, 'Bad Name')).rejects.toThrow('snapshot name is invalid')
+    snapshotContainer.mockResolvedValueOnce({ id: '', size: 1 })
+    await expect(h.sandbox.snapshot({}, 'build-run-1')).rejects.toThrow('handle is invalid')
+  })
 })

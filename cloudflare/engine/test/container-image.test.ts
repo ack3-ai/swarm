@@ -98,6 +98,30 @@ describe('container image', () => {
     expect(dockerfile).toContain('gh --version | head -n 1')
   })
 
+  it('installs pinned Go and Rust after verifying their published checksums, with agent-owned caches', () => {
+    for (const name of ['GO_SHA256_AMD64', 'GO_SHA256_ARM64', 'RUSTUP_SHA256_AMD64', 'RUSTUP_SHA256_ARM64']) {
+      expect(dockerfile).toMatch(new RegExp(`^ARG ${name}=[0-9a-f]{64}$`, 'm'))
+    }
+    expect(dockerfile).toMatch(/^ARG GO_VERSION=\d+\.\d+\.\d+$/m)
+    expect(dockerfile).toMatch(/^ARG RUST_VERSION=\d+\.\d+\.\d+$/m)
+    expect(dockerfile).toContain('echo "${go_sha256}  ${go_archive}" | sha256sum --check -')
+    expect(dockerfile).toContain('echo "${rustup_sha256}  rustup-init" | sha256sum --check -')
+    expect(dockerfile).toContain('chown -R 10001:10001 /usr/local/rustup')
+    expect(dockerfile).toContain('CARGO_HOME=/workspace/home/.cargo')
+    expect(dockerfile).toContain('GOPATH=/workspace/home/go')
+    expect(dockerfile).toContain('/workspace/home/.cargo /workspace/home/go')
+    // Recorded in TOOL_VERSIONS, so a toolchain change changes BUILD_FINGERPRINT.
+    expect(dockerfile).toContain('go version; CARGO_HOME=/usr/local/cargo cargo --version; rustc --version;')
+  })
+
+  it('installs pdftotext and the document reader, and fingerprints the reader', () => {
+    const packages = dockerfile.slice(dockerfile.indexOf('apt-get install -y --no-install-recommends \\\n'), dockerfile.indexOf('rm -rf /var/lib/apt/lists/*'))
+    expect(packages).toMatch(/\spoppler-utils\s/)
+    expect(dockerfile).toContain('COPY container/doc-text.py /usr/local/bin/ack3-read')
+    expect(dockerfile).toContain('      /usr/local/bin/ack3-read \\')
+    expect(dockerfile).toContain('chmod 0755 /usr/local/bin/ack3-*')
+  })
+
   it('exposes only a fixed privileged OS-package helper to the agent', () => {
     expect(dockerfile).toContain('COPY container/install-os-packages.py /usr/local/bin/ack3-install-os-packages')
     expect(dockerfile).toContain('ack3agent ALL=(root) NOPASSWD: /usr/local/bin/ack3-install-os-packages')

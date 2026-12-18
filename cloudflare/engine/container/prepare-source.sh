@@ -6,11 +6,13 @@ case "$ACK3_EXPECTED_TREE" in *[!0-9a-f]*|'') echo 'invalid expected Git tree' >
 case "$ACK3_EXPECTED_COMMIT" in *[!0-9a-f]*|'') echo 'invalid expected Git commit' >&2; exit 2;; esac
 test "${#ACK3_EXPECTED_TREE}" -eq 40
 test "${#ACK3_EXPECTED_COMMIT}" -eq 40
+started_at=$(date +%s)
 workspace_root=${ACK3_WORKSPACE_ROOT:-/workspace}
 source_owner=${ACK3_SOURCE_OWNER:-10001:10001}
 source_dir=$workspace_root/source
 private_dir=$workspace_root/private
-rm -rf "$source_dir"
+doc_dir=$workspace_root/doc-text
+rm -rf "$source_dir" "$doc_dir"
 install -d -m 0750 "$source_dir"
 tar --zstd -xf "$private_dir/source.tar.zst" -C "$source_dir" --no-same-owner
 package_manifest=$source_dir/.ack3-source-package.json
@@ -62,3 +64,21 @@ if [ "$actual_tree" != "$ACK3_EXPECTED_TREE" ]; then
 fi
 rm -rf "$private_dir/tree-check.git" "$private_dir/tree-check.index"
 chown -R "$source_owner" "$source_dir"
+# Text copies of the source's documents for the agents (see ack3-read). This never fails the
+# preparation. The Worker allows this script 120 s, so the pass gets at most 60 s of what is left;
+# it parses untrusted files as the agent user and skips submodules.
+doc_reader=${ACK3_READ:-/usr/local/bin/ack3-read}
+doc_budget=$((100 - $(date +%s) + started_at))
+[ "$doc_budget" -le 60 ] || doc_budget=60
+if [ -x "$doc_reader" ] && [ "$doc_budget" -ge 5 ]; then
+  if [ "$(id -u)" -eq 0 ]; then
+    set -- setpriv --reuid=10001 --regid=10001 --init-groups --inh-caps=-all --ambient-caps=-all
+  else
+    set --
+  fi
+  install -d -m 0755 "$doc_dir" && chown "$source_owner" "$doc_dir" \
+    && cut -f2 "$private_dir/source-gitlinks.tsv" | timeout -s KILL $((doc_budget + 10)) \
+      "$@" "$doc_reader" --index "$source_dir" "$doc_dir" --budget "$doc_budget" --exclude-from - \
+      >"$private_dir/doc-text.log" 2>&1 || true
+  rmdir "$doc_dir" 2>/dev/null || true
+fi

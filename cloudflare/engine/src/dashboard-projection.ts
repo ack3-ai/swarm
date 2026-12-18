@@ -1,5 +1,6 @@
 import { admissionPaused } from './run-control-state.js'
-import { providerBackoffUntil } from './provider-backoff.js'
+import { dashboardEngineActivity } from './dashboard-engine-activity.js'
+import { isLoginBackoff, providerBackoffUntil } from './provider-backoff.js'
 import { sumRecordedUsage as sumDashboardUsage, recordedUsageMatches } from './recorded-usage.js'
 export { sumRecordedUsage as sumDashboardUsage } from './recorded-usage.js'
 import { localUsageEvidence, type UsageEvidence } from './usage-evidence.js'
@@ -483,13 +484,21 @@ export function buildDashboardSnapshot(
     const lastRejectedAttempt = Math.max(0, ...currentRejections.map(item => item.attempt))
     const lastObservedAttempt = Math.max(lastRejectedAttempt, ...completions.map(item => item.attempt))
     const latestAttempt = Math.max(lastObservedAttempt, inFlight?.attempt ?? 0)
+    // A fork restarts attempt numbering but keeps the wave's original start, so an attempt
+    // is also newer when it was admitted or returned after the last recorded evidence.
+    const lastRejectedAt = Math.max(-Infinity, ...currentRejections.map(item => Date.parse(item.rejectedAt)))
+    const lastReturnedAt = Math.max(-Infinity, ...completions.map(item => Date.parse(item.recordedAt)))
+    const inFlightIsNewest = inFlight !== undefined && (inFlight.attempt > lastObservedAttempt
+      || Date.parse(inFlight.admittedAt) > Math.max(lastRejectedAt, lastReturnedAt))
+    // A fork reruns a task with attempt numbering restarted: its live attempt wins over the inherited failure.
+    const rerun = inFlightIsNewest && inFlight!.attempt <= lastObservedAttempt && currentRejections.length > 0
     let status: DashboardWaveTask['status']
     if (artifact !== undefined) status = artifact.status === 'accepted' ? 'accepted' : 'unavailable'
-    else if (waveStatus === 'current' && inFlight && inFlight.attempt > lastObservedAttempt) {
+    else if (inFlightIsNewest && (waveStatus === 'current' || (rerun && state.status === 'running'))) {
       status = state.status === 'running' ? 'awaiting-result' : 'interrupted'
     }
     else if (blocked.has(task.id) && waveStatus === 'current') status = 'blocked'
-    else if (completions.some(item => item.attempt >= lastRejectedAttempt)) status = 'returned'
+    else if (completions.some(item => item.attempt >= lastRejectedAttempt) || lastReturnedAt > lastRejectedAt) status = 'returned'
     else if (currentRejections.length > 0) status = 'rejected'
     else if (waveStatus === 'current' && admissionPaused(state, stageId, [selectedTask])) status = 'paused'
     else if (waveStatus === 'not-run') status = 'not-run'
@@ -520,7 +529,8 @@ export function buildDashboardSnapshot(
       : rejectionTiming ? rejectedAt : status === 'interrupted' ? state.updatedAt : null
     const measuredStart = status === 'accepted' && matchingReceipts[0]?.originTiming
       ? matchingReceipts[0].originTiming.startedAt
-      : rejectionTiming || ['accepted', 'returned', 'awaiting-result', 'interrupted'].includes(status) ? currentStart : null
+      : rerun && ['awaiting-result', 'interrupted'].includes(status) ? inFlight!.admittedAt
+        : rejectionTiming || ['accepted', 'returned', 'awaiting-result', 'interrupted'].includes(status) ? currentStart : null
     const timing = supervisorReceipt
       ? dashboardTiming(supervisorReceipt.startedAt, supervisorReceipt.completedAt, false, generatedAt, 'single-task-wave')
       : dashboardTiming(measuredStart, finishedAt, status === 'awaiting-result', generatedAt,
@@ -537,9 +547,14 @@ export function buildDashboardSnapshot(
       promptKind: selectedTask.promptKind, providerClass: selectedTask.providerClass,
       ...(Number.isSafeInteger(selectedTask.research?.researcher) ? { researcher: selectedTask.research!.researcher } : {}),
       role: text(selectedTask.research?.role ?? selectedTask.logicalRole), status,
+      ...(typeof selectedTask.research?.lens === 'string' ? { lens: selectedTask.research.lens } : {}),
       ...(status === 'blocked' ? { statusDetail: blocked.get(task.id)!.message } : {}),
+      ...(rerun && ['awaiting-result', 'interrupted'].includes(status) ? { statusDetail: `Failed in an earlier run (attempt ${lastRejectedAttempt}`
+        + ` at ${new Date(lastRejectedAt).toISOString()}); running again as attempt ${inFlight!.attempt}` } : {}),
       ...(backoffUntil !== null && backoffUntil > Date.parse(generatedAt)
-        ? { statusDetail: `Provider backoff until ${new Date(backoffUntil).toISOString()} (${backoffSignature})` } : {}),
+        ? { statusDetail: backoffSignature !== undefined && isLoginBackoff(backoffSignature)
+          ? `Login failed (${backoffSignature}): upload a new login; next try ${new Date(backoffUntil).toISOString()}`
+          : `Provider backoff until ${new Date(backoffUntil).toISOString()} (${backoffSignature})` } : {}),
       workspace: selectedTask.providerClass === 'deterministic' ? undefined : { key: selectedTask.workspaceKey, policy: selectedTask.workspaceMode },
       lastAttempt: (Math.max(latestAttempt, matchingReceipts[0]?.attempt ?? 0) || null), lastReceiptAt: returnedAt ?? latest?.recordedAt ?? null,
       context: selectedTask.providerClass === 'deterministic' ? undefined : dashboardContext(matchingReceipts[0]?.originTiming && matchingReceipts[0].originTiming.runId !== state.runId ? { journal: [] } : state, {
@@ -624,10 +639,13 @@ export function buildDashboardSnapshot(
         status: state.controls.lastReceipt.outcome.status,
         ...(state.controls.lastReceipt.outcome.status === 'applied' ? {}
           : { detail: state.controls.lastReceipt.outcome.detail.message }) },
-      blockedTasks: [...blocked.values()] },
+      blockedTasks: [...blocked.values()],
+      ...(state.controls?.discoveryClose === undefined ? {} : { discoveryClose: state.controls.discoveryClose }),
+      ...(definition.configuration?.discoveryLimitAction === 'hold' ? { discoveryLimitAction: 'hold' as const } : {}) },
     recordedUsage, accountingUncertain: !usageEvidence.historyComplete || usageEvidence.interruptions.length > 0,
     provisionalUsage: sumDashboardUsage(provisionalCompletions.map(entry => entry.usage)), stages, waves,
     agents: [...agentMap.values()], activity: [...activity.values()], findings: projectedFindings, nodes: [...nodes.values()], edges: [...edges.values()], provisionalCompletions,
     freshness: { recordedAt: state.updatedAt, liveReceipts: uniqueLive.size, legacyReceipts: live.legacyCount,
-      receiptsTruncated: live.truncated, inFlightTokensKnown: false }, limitations: [...limitations] }
+      receiptsTruncated: live.truncated, inFlightTokensKnown: false }, limitations: [...limitations],
+    engine: dashboardEngineActivity(state) }
 }

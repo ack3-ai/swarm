@@ -14,6 +14,8 @@ import { readAgentObservationHealth, type AgentObservationIdentity } from './age
 import { readAgentLogIndex } from './agent-execution-log.js'
 import { sha256 } from './canonical.js'
 import type { DashboardSnapshot } from './dashboard-types.js'
+import { dashboardOperations, sealedContainerMemoryMiB } from './dashboard-operations.js'
+import type { RunCommandScope } from './run-commands.js'
 
 interface MonitorStore {
   ensureRoutingSchema(): Promise<void>
@@ -32,7 +34,7 @@ async function observeWorkflowStatus(reader: WorkflowStatusReader | undefined, s
     // A slow native status read must not hide the independently saved audit data.
     return await Promise.race([
       reader(state.runId, state),
-      new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 2_000) }),
+      new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 5_000) }),
     ])
   } catch { return null }
   finally { if (timer !== undefined) clearTimeout(timer) }
@@ -45,7 +47,11 @@ const json = (value: unknown, status = 200) => Response.json(value, {
 /** Read the latest command for this audit. Native acknowledgement can remain
  * pending after the logical receipt is saved, and a completed source can admit
  * later fork commands without changing its immutable state. */
-async function observeCommandStatus(state: RunState, index: Pick<D1Database, 'prepare'>): Promise<DashboardSnapshot['commandStatus']> {
+type CommandObservation = Pick<DashboardSnapshot, 'commandStatus' | 'lastCommand'>
+
+/** The journal's newest command: its status when the saved state does not reflect it yet, else what it was. */
+async function observeCommandStatus(state: RunState, index: Pick<D1Database, 'prepare'>): Promise<CommandObservation> {
+  const unavailable: CommandObservation = { commandStatus: { kind: 'unavailable' }, lastCommand: null }
   try {
     const auditId = state.rootRunId
     const savedRevision = state.controls?.revision ?? 0
@@ -53,12 +59,12 @@ async function observeCommandStatus(state: RunState, index: Pick<D1Database, 'pr
       FROM audit_run_commands WHERE audit_id = ?1 ORDER BY revision DESC, version DESC LIMIT 1`)
       .bind(auditId).first<{ audit_id: string; revision: number; command_id: string; version: number;
         operation_json: string; operation_digest: string }>()
-    if (row === null) return savedRevision === 0 ? null : { kind: 'unavailable' }
+    if (row === null) return savedRevision === 0 ? { commandStatus: null, lastCommand: null } : unavailable
     const operation: unknown = JSON.parse(row.operation_json)
-    if (operation === null || typeof operation !== 'object' || Array.isArray(operation)) return { kind: 'unavailable' }
+    if (operation === null || typeof operation !== 'object' || Array.isArray(operation)) return unavailable
     const record = operation as Record<string, unknown>
     const command = record.command
-    if (command === null || typeof command !== 'object' || Array.isArray(command)) return { kind: 'unavailable' }
+    if (command === null || typeof command !== 'object' || Array.isArray(command)) return unavailable
     const fields = command as Record<string, unknown>
     if (row.audit_id !== auditId || record.auditId !== auditId || record.revision !== row.revision
       || record.version !== row.version || fields.id !== row.command_id
@@ -69,21 +75,26 @@ async function observeCommandStatus(state: RunState, index: Pick<D1Database, 'pr
       || typeof record.status !== 'string' || !['accepted', 'waiting', 'applying', 'applied', 'rejected', 'failed', 'superseded'].includes(record.status)
       || typeof record.commandDigest !== 'string' || record.commandDigest !== await sha256(command)
       || typeof row.operation_digest !== 'string' || row.operation_digest !== await sha256(operation)) {
-      return { kind: 'unavailable' }
+      return unavailable
     }
     const status = record.status as Extract<DashboardSnapshot['commandStatus'], { kind: 'recorded' }>['status']
     const reflected = row.revision === savedRevision && fields.id === state.controls?.lastReceipt.commandId
       && status === state.controls.lastReceipt.outcome.status
-    return reflected ? null : { kind: 'recorded', commandId: fields.id, action: fields.action,
-      status, revision: row.revision }
-  } catch { return { kind: 'unavailable' } }
+    if (reflected) {
+      const reason = typeof fields.reason === 'string' ? fields.reason.slice(0, 300) : undefined
+      return { commandStatus: null, lastCommand: { commandId: fields.id, action: fields.action,
+        ...(reason ? { reason } : {}), ...(fields.scope !== undefined ? { scope: fields.scope as RunCommandScope } : {}) } }
+    }
+    return { commandStatus: { kind: 'recorded', commandId: fields.id, action: fields.action, status, revision: row.revision },
+      lastCommand: null }
+  } catch { return unavailable }
 }
 
 /** Called only after the existing operator authorization boundary. No control calls or writes. */
 export async function monitoringRoute(
   request: Request,
   store: MonitorStore,
-  bucket: Pick<R2Bucket, 'list' | 'get'>,
+  bucket: Pick<R2Bucket, 'list' | 'get'> & Partial<Pick<R2Bucket, 'head'>>,
   index: Pick<D1Database, 'prepare'>,
   artifactReader: ArtifactReader,
   packages: Pick<R2Bucket, 'get'>,
@@ -243,9 +254,14 @@ export async function monitoringRoute(
       subscriptionWait: wait?.status === 'fulfilled' ? wait.value?.subscriptionWait ?? null : null,
     }
   })
-  return json({ ...reconcileDashboardStatus(buildDashboardSnapshot(state, definition,
-    { ...live, truncated: live.truncated || history.incomplete }, undefined, [], usageEvidence), workflow), workflow,
-    commandStatus: await observeCommandStatus(state, index),
+  const snapshot = reconcileDashboardStatus(buildDashboardSnapshot(state, definition,
+    { ...live, truncated: live.truncated || history.incomplete }, undefined, [], usageEvidence), workflow)
+  const operations = await dashboardOperations({ state, snapshot, workflow, observationHealth, index, bucket,
+    lineageAuditIds: history.runs.map(run => run.state.rootRunId).filter((value): value is string => typeof value === 'string'),
+    memoryMiB: sealedContainerMemoryMiB(definition) })
+  return json({ ...snapshot, workflow,
+    ...await observeCommandStatus(state, index),
+    operations,
     observationHealth,
     configuration: { ...definition.configuration, runtime: state.runtimeRelease ?? null, releaseDigest: state.releaseDigest } })
 }

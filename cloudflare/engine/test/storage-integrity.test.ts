@@ -210,6 +210,24 @@ describe('Cloudflare content-addressed checkpoint storage', () => {
     await expect(store.getCheckpoint(checkpoint.digest)).rejects.toThrow('checkpoint object digest mismatch')
   })
 
+  it('verifies an existing checkpoint instead of writing it again under the bucket lock', async () => {
+    const { memoryR2 } = await import('./support/memory-r2.js')
+    const { bucket, objects } = memoryR2()
+    const store = () => new CloudflareRunStore(bucket, bucket, new TestD1() as unknown as D1Database)
+    const release = await sealReleasePackage(audit0PackageBody)
+    const machine = await createControlledMachine(audit0Definition, release.digest, 'storage-locked')
+    await machine.start()
+    const checkpoint = await machine.seal()
+    await store().putCheckpoint(checkpoint)
+    // A fork's inherited checkpoint or a retried step: a fresh store writes it again and succeeds.
+    await expect(store().putCheckpoint(checkpoint)).resolves.toBeUndefined()
+    expect(await store().getCheckpoint(checkpoint.digest)).toEqual(checkpoint)
+    // A different object under the key is refused, not overwritten.
+    const key = `checkpoints/sha256/${checkpoint.digest}.json`
+    objects.set(key, { ...objects.get(key)!, checksum: 'f'.repeat(64) })
+    await expect(store().putCheckpoint(checkpoint)).rejects.toThrow('checkpoint object differs')
+  })
+
   it('applies the same byte checks to immutable releases and mutable run state', async () => {
     const bucket = new FakeR2Bucket()
     const store = new CloudflareRunStore(

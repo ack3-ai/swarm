@@ -37,6 +37,23 @@ type RuntimeEnv = Readonly<Record<string, unknown>> & {
   RUNTIME_SLOT_POOL_ENABLED?: string
   INDEX?: D1Database
   VERSION_METADATA?: WorkerVersionMetadata
+  ACK3_HOTFIX_REPORTED_VERSION_ID?: string
+}
+
+let reportedHotfix = false
+/** Emergency only: a slot whose pinned run cannot progress on its deployed code may receive a
+ * hotfix that keeps reporting the pinned Worker version, so that run's own controls can finish.
+ * Each use is logged with the real version; remove the binding once that run has retired. */
+function reportedWorkerVersion(env: RuntimeEnv): string | undefined {
+  const override = env.ACK3_HOTFIX_REPORTED_VERSION_ID
+  if (override === undefined || override === '') return env.VERSION_METADATA?.id
+  if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(override)) throw new TypeError('hotfix reported version is invalid')
+  if (!reportedHotfix) {
+    reportedHotfix = true
+    console.warn(JSON.stringify({ schemaVersion: 1, kind: 'runtime-identity-hotfix',
+      reportedWorkerVersionId: override, deployedWorkerVersionId: env.VERSION_METADATA?.id ?? null }))
+  }
+  return override
 }
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -155,7 +172,7 @@ export function localRuntimeRelease(env: RuntimeEnv): RuntimeRelease {
   if (!/^[0-9a-f]{40}$/.test(embeddedCommit)) {
     throw new TypeError('runtime bundle commit is invalid')
   }
-  const workerVersionId = env.VERSION_METADATA?.id
+  const workerVersionId = reportedWorkerVersion(env)
   const release = { ...declaration, frameworkCommit: embeddedCommit, workerVersionId }
   assertRuntimeRelease(release)
   return release
@@ -180,14 +197,16 @@ function assertCatalogMatch(entry: RuntimeCatalogEntry, release: RuntimeRelease)
     || entry.workerService !== release.workerService
     || entry.workflowName !== release.workflowName
     || entry.containerImageDigest !== release.containerImageDigest) {
-    throw new RuntimeIdentityMismatch(`runtime release identity differs from its catalog: ${entry.id}`)
+    throw new RuntimeIdentityMismatch(`runtime release identity differs from its catalog: ${entry.id}`
+      + ' (right after a publish, the front door may not have caught up yet; retry in a minute)')
   }
 }
 
 function assertStableSlotMatch(entry: RuntimeCatalogEntry, release: RuntimeRelease): void {
   if (entry.id !== release.id || entry.workerService !== release.workerService
     || entry.workflowName !== release.workflowName) {
-    throw new RuntimeIdentityMismatch(`runtime slot identity differs from its catalog: ${entry.id}`)
+    throw new RuntimeIdentityMismatch(`runtime slot identity differs from its catalog: ${entry.id}`
+      + ' (right after a publish, the front door may not have caught up yet; retry in a minute)')
   }
 }
 

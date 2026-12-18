@@ -242,6 +242,18 @@
         border-color: #ffb5b5;
         background: #ffb5b508;
       }
+      .operations { margin: 8px 0 0; display: grid; gap: 8px; font-size: 12px; }
+      .operations .notice { margin-bottom: 0; }
+      .engine-activity { margin: 6px 0 0; font-size: 12px; }
+      .engine-activity ol { max-height: 220px; overflow: auto; margin: 4px 0 0; padding-left: 18px; }
+      .engine-activity time { font-family: var(--mono, monospace); opacity: .75; }
+      .operations table { width: 100%; border-collapse: collapse; }
+      .operations td, .operations th { text-align: left; padding: 3px 8px 3px 0; vertical-align: top; }
+      .problem-error { color: #ffb5b5; }
+      .problem-warning { color: #e4c69b; }
+      .finding-filters { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+      .finding-filters .chip { font-size: 11px; padding: 3px 8px; border: 1px solid #ffffff22; border-radius: 999px; background: transparent; color: inherit; cursor: pointer; }
+      .finding-filters .chip.active { border-color: var(--cyan); color: var(--cyan); }
       .stats {
         display: grid;
         grid-template-columns: repeat(4, 1fr);
@@ -664,6 +676,8 @@
         background: #000a;
         backdrop-filter: blur(3px);
       }
+      #source-dialog[open] { display: flex; flex-direction: column; overflow: hidden; }
+      #source-dialog #source-body { flex: 1 1 auto; min-height: 0; overflow: auto; }
       dialog.narrow {
         width: 480px;
       }
@@ -952,6 +966,8 @@
           <div class="row"><h1>Audit overview</h1><span id="run-status" class="pill" role="status"></span></div>
           <p id="run-summary"></p>
           <p id="control-summary" class="fine"></p>
+          <div id="engine-activity" class="engine-activity" hidden></div>
+          <div id="operations" class="operations"></div>
           <p id="control-guidance" class="fine">This dashboard is read-only. Use the authenticated command API for pause, continue, cancel, or fork. The API validates each decision against the current audit.</p>
         </div>
         <div
@@ -965,7 +981,7 @@
       <div class="stats" id="stats"></div>
       <p class="chart-note" id="throughput-summary"></p>
       <div class="stage-flow" id="stages" aria-label="Audit stages"></div>
-      <nav id="view-nav" aria-label="Dashboard views">
+      <nav id="view-nav" aria-label="Dashboard views" hidden>
         <button data-view="overview" class="active">Agents & activity</button
         ><button data-view="lineage">Finding history</button
         ><button data-view="handovers">Reviews &amp; evidence</button
@@ -988,7 +1004,9 @@
             <label>Output <select id="report-artifact" aria-label="Report output"></select></label>
             <label>Document <select id="report-file" aria-label="Report document"></select></label>
             <label><input type="checkbox" id="report-raw"> Markdown source</label>
+            <label title="Order report items Critical first; other sections keep their place"><input type="checkbox" id="report-sort" checked> Most severe first</label>
             <button id="report-retry" class="quiet">Reload report</button>
+            <button id="report-download" class="quiet" title="Save the selected document as Markdown">Download report ↓</button>
           </div>
           <p id="report-meta" class="fine mono"></p>
           <div id="report-content"></div>
@@ -1023,7 +1041,7 @@
             <div class="log-toolbar"><label>Show <select id="inspector-filter"><option value="all">Conversation</option><option value="messages">Messages</option><option value="tools">Tools</option><option value="search">Search &amp; sources</option><option value="reasoning">Reasoning</option><option value="diagnostics">Diagnostics &amp; steps</option></select></label><label class="log-search"><input id="inspector-search" type="search" aria-label="Search recorded output" placeholder="Search loaded history…" autocomplete="off"></label><label><input type="checkbox" id="inspector-raw"> Raw events</label><span id="inspector-count" class="fine"></span></div>
             <div id="inspector-transcript" class="agent-transcript" tabindex="0" aria-label="Readable agent transcript"></div>
             <pre id="inspector-log" hidden tabindex="0" aria-label="Agent execution log" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:600px;overflow:auto"></pre>
-            <div class="history-controls"><button id="inspector-more" class="quiet" hidden>Load more messages</button><button id="inspector-latest" class="quiet">Jump to latest</button></div>
+            <div class="history-controls"><button id="inspector-more" class="quiet" hidden>Load more messages</button><button id="inspector-latest" class="quiet" title="Read the whole history and keep following new output">Jump to latest</button><button id="inspector-newest" class="quiet" title="Skip earlier history: read only the newest output and keep following it">Load newest</button></div>
           </section>
           <section id="inspector-tab-prompt" hidden><p class="fine" id="inspector-prompt-status"></p><pre id="inspector-prompt" class="prompt-content"></pre><details class="protocol-detail"><summary>Researcher protocol</summary><pre id="inspector-protocol" class="prompt-content"></pre></details></section>
           <section id="inspector-tab-environment" hidden><div class="environment-grid"><section aria-label="Session and context" id="inspector-context"></section><section aria-label="Filesystem and workspace" id="inspector-filesystem"></section></div></section>
@@ -1101,6 +1119,7 @@
               placeholder="Filter identifiers or contributor…"
               style="margin-top: 15px"
             />
+            <div id="finding-filters" class="finding-filters fine"></div>
             <div id="finding-list" class="finding-list"></div>
           </aside>
           <article class="panel">
@@ -1241,7 +1260,7 @@
       const cachedLabel = (usage) => usage.cacheAccountingComplete === true
         ? num(usage.cachedInputTokens || 0)
         : usage.cachedInputTokens > 0 ? `${num(usage.cachedInputTokens)} recorded` : 'Unknown';
-      let inspectorKey = null, inspectorData = null, inspectorController = null, inspectorTimer = null, inspectorAttempt = null, inspectorOffset = 0, inspectorTail = "", inspectorTranscript = newAgentTranscript(), inspectorLoading = false;
+      let inspectorKey = null, inspectorData = null, inspectorController = null, inspectorTimer = null, inspectorAttempt = null, inspectorOffset = 0, inspectorTail = "", inspectorTranscript = newAgentTranscript(), inspectorLoading = false, inspectorSkipped = 0, inspectorAttemptChosen = false;
       let snapshot = null,
         snapshotSampleAt = Date.now(),
         waveMetric = "tokens",
@@ -1310,15 +1329,58 @@
           );
         return r.json();
       }
+      // With no saved runs the page shows a calm empty state and reads the run list again.
+      const emptyRunsNote = "No audits yet. New audits appear here automatically. Use Example to preview the dashboard.";
+      const emptyRunsPollMs = 15000;
+      let emptyRuns = false;
+      /** What a page of the run list means: an older-runs page never empties the list. */
+      function runListOutcome(page, append) {
+        if (append) return "append";
+        return page.runs.length ? "load" : "empty";
+      }
+      /** Milliseconds until an empty run list is read again, or null when nothing should check. */
+      function emptyRunsPollDelay(empty, hidden, example) {
+        return empty && !hidden && !example ? emptyRunsPollMs : null;
+      }
+      /** Inside the Example the same button leads back to the saved audits. */
+      function exampleButtonLabel(example) {
+        return example ? "Back to audits" : "Example";
+      }
+      function syncExampleButton() {
+        $("example").textContent = exampleButtonLabel(isExample);
+        $("example").title = isExample ? "Leave the example and load the saved audits" : "Show a synthetic example run";
+      }
+      /** The tabs, stage bar and sections need a run; until one exists only the note shows. */
+      function showEmptyRuns() {
+        snapshot = null;
+        showError("");
+        $("mode").textContent = "PRIVATE AUDIT DATA";
+        $("mode").className = "pill live";
+        $("run-context").textContent = "Connected";
+        $("run-summary").textContent = "Connected · no audits yet";
+        $("freshness").textContent = `Checking for new audits every ${emptyRunsPollMs / 1000}s while visible`;
+        $("notice").textContent = emptyRunsNote;
+        $("notice").hidden = false;
+        $("stats").replaceChildren();
+        $("stages").replaceChildren();
+        for (const id of ["view-nav", "stats", "stages", "overview", "lineage", "handovers", "costs", "report", "configuration"])
+          $(id).hidden = true;
+      }
       function schedule() {
         clearTimeout(timer);
+        const emptyDelay = emptyRunsPollDelay(emptyRuns, document.hidden, isExample);
+        if (emptyDelay !== null) {
+          timer = setTimeout(() => listRuns(), emptyDelay);
+          return;
+        }
         const refresh = workflowRefreshState(snapshot);
         if (
           !isExample &&
           !document.hidden &&
           refresh.active
         )
-          timer = setTimeout(() => loadRun(snapshot.run.id, false), 5000);
+          // The engine saves progress and agent output every 15 seconds: refreshing faster re-reads unchanged data.
+          timer = setTimeout(() => loadRun(snapshot.run.id, false), 15000);
       }
       function workflowRefreshState(value) {
         const status = value?.workflow?.status;
@@ -1333,7 +1395,7 @@
           active: true,
           label: status === "unknown"
             ? "Workflow status unknown · refreshing until resolved"
-            : `Workflow ${status} · refresh every 5s while visible`,
+            : `Workflow ${status} · refresh every 15s while visible`,
         };
       }
       async function listRuns(append = false) {
@@ -1357,21 +1419,19 @@
           }
           cursor = data.nextCursor;
           $("more").hidden = !cursor;
-          if (!append && data.runs.length) await loadRun(data.runs[0].id, true);
-          else if (!append) {
-            snapshot = null;
-            showError("No saved runs are indexed yet.");
-            $("run-summary").textContent = "Connected · no indexed runs";
-            $("stats").replaceChildren();
-            $("stages").replaceChildren();
-            $("overview").hidden =
-              $("lineage").hidden =
-              $("costs").hidden =
-                true;
+          const outcome = runListOutcome(data, append);
+          emptyRuns = outcome === "empty";
+          if (outcome === "load") await loadRun(data.runs[0].id, true);
+          else if (outcome === "empty") {
+            showEmptyRuns();
+            schedule();
           } else schedule();
         } catch (e) {
-          if (e.name !== "AbortError" && current === epoch)
+          if (e.name !== "AbortError" && current === epoch) {
             showError(e.message);
+            // A failed re-check of an empty list keeps checking.
+            if (emptyRuns) schedule();
+          }
         }
       }
       async function loadRun(id, reset) {
@@ -1395,6 +1455,7 @@
           if (option) option.textContent = `${data.run.id} · ${data.executionStatus || data.run.status}`;
           snapshotSampleAt = Date.now();
           isExample = false;
+          syncExampleButton();
           if (reset) resetSelection();
           showError("");
           render();
@@ -1439,6 +1500,19 @@
         return usage?.costAccountingComplete === true ? "Calculated from configured rates."
           : usage?.costUsd > 0 ? "Some usage or pricing is missing."
           : "Usage or pricing is missing.";
+      }
+      // What the engine is doing when no agent runs: the saved steps, newest first.
+      function engineActivityMarkup(engine, status) {
+        const last = engine.events[engine.events.length - 1];
+        const at = last ? Date.parse(last.at) : NaN;
+        const since = Number.isFinite(at) ? ` since ${new Date(at).toLocaleTimeString()} (${Math.max(0, Math.floor((Date.now() - at) / 60_000))} min)` : "";
+        const now = engine.inFlight.length
+          ? `${num(engine.inFlight.length)} agent(s) running: ${engine.inFlight.map(a => `${a.taskId} attempt ${num(a.attempt)} since ${new Date(a.admittedAt).toLocaleTimeString()}`).join(", ")}`
+          : status === "running" ? `no agent running; engine work between agents${since}, last step: ${last?.label || "none"}` : `run ${status}`;
+        const rows = [...engine.events].reverse().map(e => `<li><time title="${esc(e.at)}">${esc(new Date(e.at).toLocaleTimeString())}</time> ${esc(e.label)}`
+          + `${e.stageId ? ` · ${esc(e.stageId)}` : ""}${e.taskId ? ` · ${esc(e.taskId)}` : ""}${e.attempt ? ` · attempt ${num(e.attempt)}` : ""}`
+          + `${e.detail ? ` · <span class="fine">${esc(e.detail)}</span>` : ""}</li>`).join("");
+        return `<details data-disclosure="engine"><summary>Engine: ${esc(now)}</summary><ol>${rows}</ol></details>`;
       }
       function duration(ms) {
         if (ms == null || !Number.isFinite(ms) || ms < 0) return "Time unavailable";
@@ -1510,10 +1584,13 @@
           ["Cost limit", limits.maxCostUsd == null ? "Not set" : money(limits.maxCostUsd)],
           ["Baseline build", config.target?.runtime?.buildRequired === false ? "Optional" : "Required"],
           ["Command time limit", config.target?.runtime?.commandTimeoutMinutes === undefined ? "None" : `${config.target.runtime.commandTimeoutMinutes} minutes`],
+          ["Container size", config.target?.runtime?.container === undefined ? "Default (1 vCPU, 8 GiB, 6 GB)" : `${config.target.runtime.container.vcpu} vCPU, ${config.target.runtime.container.memoryMiB / 1024} GiB, ${config.target.runtime.container.diskMB / 1000} GB`],
           ["Keep PoC tests", config.keepPocs === true ? "Yes, for the verifier" : "No"],
           ["Submission check", config.submitCheck === true ? "Yes, with ack3-submit" : "No"],
           ...(config.pools || []).filter(pool => Array.isArray(pool.fallbackCredentialSources)).map(pool =>
             [`Claude accounts (${pool.id})`, [pool.credentialSource, ...pool.fallbackCredentialSources].join(", ")]),
+          ...(config.poolPrompts || []).map(entry => [`Prompts (${entry.pool})`, `Custom prompts · sha256 ${String(entry.digest).slice(0, 12)}`]),
+          ...(Array.isArray(config.lenses) ? [["Lenses", config.lenses.join(", ")]] : []),
           ["Container image", config.environment?.image || runtime.containerImageDigest || "Not recorded"],
           ["Runtime", runtime.id || "Not recorded"],
           ["Manifest revisions", (config.revisions || []).length || 1],
@@ -1522,18 +1599,111 @@
           ["Audit scope", config.scope ? "Scope file (below)" : "Not set"],
         ];
         const scope = config.scope ? `<h3>Audit scope</h3><pre class="prompt-content">${esc(config.scope)}</pre>` : "";
-        const pools = (config.pools || []).map(pool => `<tr><td>${esc(pool.id)}</td><td>${esc(pool.model)}</td><td>${num(pool.agents)}</td><td>${pool.required ? "Required" : "Optional"}</td><td>${esc(pool.reasoningEffort || "Not recorded")}</td></tr>`).join("");
-        $("configuration-content").innerHTML = `<dl class="config-grid">${rows.map(([name,value]) => `<div class="${name === "Container image" ? "wide" : ""}"><dt>${esc(name)}</dt><dd>${esc(value)}</dd></div>`).join("")}</dl><p class="fine">Discovery limits stop new research. Started work and later stages finish.</p><h3>Research model pools</h3><div class="table-wrap"><table><thead><tr><th>Pool</th><th>Model</th><th>Researchers</th><th>Participation</th><th>Reasoning</th></tr></thead><tbody>${pools}</tbody></table></div>${scope}`;
+        // A pool's discovery waves: through the last wave with one of its tasks (a pool may run fewer than the maximum).
+        const discoveryWaves = (config.stages || []).find(stage => stage.kind === "discovery")?.waves || [];
+        const poolWaves = pool => {
+          if (!pool.agents) return "–";
+          // A pool that waits (waitFor) says for whom: "8 · after wave 0, waits for pool-a's 3 waves".
+          const wait = (config.poolWaits || []).find(value => value.poolId === pool.id);
+          const waits = wait ? ` · after wave ${num(wait.afterWave)}, waits for ${wait.waitForPool}'s ${num(wait.waves)} waves` : "";
+          for (let index = discoveryWaves.length - 1; index >= 0; index--) {
+            if ((discoveryWaves[index].tasks || []).some(task => task.pool === pool.id)) return `${num(index + 1)}${waits}`;
+          }
+          return config.maxDiscoveryWaves ?? "Not recorded";
+        };
+        const pools = (config.pools || []).map(pool => `<tr><td>${esc(pool.id)}</td><td>${esc(pool.model)}</td><td>${num(pool.agents)}</td><td>${esc(poolWaves(pool))}</td><td>${pool.required ? "Required" : "Optional"}</td><td>${esc(pool.reasoningEffort || "Not recorded")}</td></tr>`).join("");
+        $("configuration-content").innerHTML = `<dl class="config-grid">${rows.map(([name,value]) => `<div class="${name === "Container image" ? "wide" : ""}"><dt>${esc(name)}</dt><dd>${esc(value)}</dd></div>`).join("")}</dl><p class="fine">Discovery limits stop new research. Started work and later stages finish.</p><h3>Research model pools</h3><div class="table-wrap"><table><thead><tr><th>Pool</th><th>Model</th><th>Researchers</th><th>Discovery waves</th><th>Participation</th><th>Reasoning</th></tr></thead><tbody>${pools}</tbody></table></div>${scope}`;
         $("configuration-json").textContent = JSON.stringify(config, null, 2);
       }
-      function controlSummary(control, command) {
+      // Says in words what a pause holds back and what it means for discovery.
+      function pauseScopeText(scope) {
+        if (!scope || typeof scope !== "object") return { text: "an unknown scope" };
+        if (scope.kind === "audit") return { text: "the whole audit: no new task starts", holdsDiscovery: true };
+        if (scope.kind === "stage") return scope.stageId === "discovery"
+          ? { text: "discovery: no new wave starts", holdsDiscovery: true }
+          : { text: `stage ${scope.stageId}: it waits for continue`, laterStage: true };
+        if (scope.kind === "pool") return { text: `pool ${scope.poolId}${Number.isInteger(scope.fromWave) ? ` from wave-${scope.fromWave}` : ""}: no new wave starts`, holdsDiscovery: true };
+        if (scope.kind === "tasks") {
+          const ids = Array.isArray(scope.taskIds) ? scope.taskIds : [], waves = new Map(), other = [];
+          for (const id of ids) {
+            const match = /^(?:pool-(.+)|(core)|(additive))-wave-(\d+)-research-\d+$/.exec(id);
+            if (!match) { other.push(id); continue; }
+            const pool = match[1] || (match[2] ? "luna" : "deepseek");
+            waves.set(pool, [...new Set([...(waves.get(pool) || []), Number(match[4])])].sort((a, b) => a - b));
+          }
+          const parts = [...waves].map(([pool, list]) => `${pool} ${list.map(wave => `wave-${wave}`).join(", ")}`)
+            .concat(other.length > 5 ? [...other.slice(0, 5), `${other.length - 5} more`] : other);
+          return { text: `${parts.join("; ")} (${ids.length} task${ids.length === 1 ? "" : "s"})`, holdsDiscovery: waves.size > 0 };
+        }
+        return { text: JSON.stringify(scope) };
+      }
+      function pauseSummary(pauses) {
+        if (!pauses?.length) return "";
+        const described = pauses.map(pauseScopeText);
+        const effect = described.some(item => item.holdsDiscovery)
+          ? ". Discovery stays open until you continue or cancel"
+          : described.some(item => item.laterStage) ? ". Earlier stages still finish; the paused stage waits for continue" : "";
+        return `Paused: ${described.map(item => item.text).join("; ")}${effect}`;
+      }
+      function lastCommandText(control, last) {
+        const outcome = control?.lastOutcome;
+        if (!outcome) return "";
+        const known = last && last.commandId === outcome.commandId;
+        const what = known ? ` (${last.action}${last.scope ? ` ${pauseScopeText(last.scope).text.split(":")[0]}` : ""}${last.reason ? `: "${last.reason}"` : ""})` : "";
+        return `Last command ${outcome.commandId}${what}: ${outcome.status}${outcome.detail ? ` · ${outcome.detail}` : ""}`;
+      }
+      function controlSummary(control, command, last) {
         return [
-          control?.pauses?.length ? `${control.pauses.length} admission hold(s)` : "",
+          pauseSummary(control?.pauses),
+          control?.discoveryClose ? `Discovery closed by ${control.discoveryClose.commandId}: running work finishes, then synthesis` : "",
+          control?.discoveryLimitAction === "hold" && !control?.discoveryClose ? "Discovery holds at its limits: close it or fork for more" : "",
           control?.blockedTasks?.length ? `${control.blockedTasks.length} blocked task(s)` : "",
-          control?.lastOutcome ? `Saved decision ${control.lastOutcome.commandId}: ${control.lastOutcome.status}${control.lastOutcome.detail ? ` · ${control.lastOutcome.detail}` : ""}` : "",
+          lastCommandText(control, last),
           command?.kind === "recorded" ? `Command journal ${command.commandId}: ${command.action} · ${command.status} (revision ${command.revision})` : "",
           command?.kind === "unavailable" ? "Command journal status unavailable" : "",
         ].filter(Boolean).join(" · ");
+      }
+      function megabytes(bytes) { return `${(bytes / 1024 / 1024).toFixed(1)} MB`; }
+      function taskProblem(task) {
+        return snapshot?.operations?.problems?.find(problem => problem.taskId === task.taskId)?.message || "";
+      }
+      function operationsMarkup(operations) {
+        if (!operations) return "";
+        const parts = [];
+        const applying = (operations.commands || []).filter(item => ["accepted", "applying", "waiting"].includes(item.status));
+        for (const item of applying) {
+          parts.push(`<p class="notice">Applying ${esc(item.action)} ${esc(item.commandId)} (${esc(item.status)}${item.acceptedAt ? ` since ${esc(new Date(item.acceptedAt).toLocaleTimeString())}` : ""})${item.reason ? `: "${esc(item.reason)}"` : ""}</p>`);
+        }
+        const problems = operations.problems || [];
+        if (problems.length) {
+          const row = problem => `<li class="problem-${esc(problem.severity)}">${problem.at ? `${esc(new Date(problem.at).toLocaleString())} · ` : ""}${problem.taskId ? `${esc(problem.taskId)}${problem.attempt ? ` attempt ${num(problem.attempt)}` : ""} · ` : ""}${esc(problem.message)}</li>`;
+          const errors = problems.filter(problem => problem.severity === "error").length;
+          parts.push(`<details class="notice ${errors ? "error" : ""}" ${errors ? "open" : ""}><summary>Problems: ${num(problems.length)}${errors ? ` (${num(errors)} errors)` : ""}</summary><ul>${problems.slice(0, 40).map(row).join("")}</ul></details>`);
+        }
+        const facts = [];
+        if (typeof operations.stateBytes === "number") {
+          facts.push(operations.stateBytes > 24 * 1024 * 1024 ? `<span class="problem-error">State ${megabytes(operations.stateBytes)}: over the coordinator's 24 MB, so commands are refused</span>`
+            : operations.stateBytes > 15 * 1024 * 1024 ? `<span class="problem-warning">State ${megabytes(operations.stateBytes)} (coordinator limit 24 MB)</span>` : `State ${megabytes(operations.stateBytes)}`);
+        }
+        if (operations.containerEstimate) {
+          const c = operations.containerEstimate;
+          facts.push(`Containers about ${c.laneHours} lane-hours at ${c.memoryGiB} GiB, about $${c.usd.toFixed(2)} (estimate)`);
+        }
+        if (operations.leases) {
+          facts.push(operations.leases.length ? `Open slot leases: ${operations.leases.map(slot => `${esc(slot.slotId)}: ${slot.runs.map(run => `${esc(run.runId)} (${esc(run.status || "no state")})`).join(", ")}`).join("; ")}` : "No open slot leases");
+        }
+        if (facts.length) parts.push(`<p class="fine">${facts.join(" · ")}</p>`);
+        if (operations.lineage?.length) {
+          parts.push(`<p class="fine">Fork lineage: ${operations.lineage.map(item => `${esc(item.runId)} (${esc(item.status || "unknown")})`).join(" → ")} → this run. Inherited tasks name their original execution; open that run for their logs.</p>`);
+        }
+        const commands = operations.commands || [];
+        if (commands.length) {
+          const row = item => `<tr><td>${item.acceptedAt ? esc(new Date(item.acceptedAt).toLocaleString()) : ""}</td><td>${esc(item.auditId)}</td><td>${esc(item.commandId)}</td><td>${esc(item.action)}</td><td class="${["rejected", "failed"].includes(item.status) ? "problem-error" : ""}">${esc(item.status)}</td><td>${esc(item.reason || "")}${item.detail ? ` · ${esc(item.detail)}` : ""}</td></tr>`;
+          parts.push(`<details><summary>Commands: ${num(commands.length)}</summary><table><thead><tr><th>Accepted</th><th>Audit</th><th>Command</th><th>Action</th><th>Status</th><th>Reason</th></tr></thead><tbody>${commands.map(row).join("")}</tbody></table></details>`);
+        } else if (operations.commands === null) {
+          parts.push(`<p class="fine">Command list unavailable</p>`);
+        }
+        return parts.join("");
       }
       function render() {
         if (!snapshot) return;
@@ -1555,7 +1725,11 @@
           (snapshot.run.fork ? ` · source ${snapshot.run.fork.sourceRunId} at generation ${snapshot.run.fork.sourceGeneration} (${snapshot.run.fork.sourceDigest.slice(0, 12)}; ${snapshot.run.fork.boundary})` : "");
         const control = snapshot.control;
         const command = snapshot.commandStatus;
-        $("control-summary").textContent = [controlSummary(control, command), quotaWaitSummary()].filter(Boolean).join(" · ");
+        $("control-summary").textContent = [controlSummary(control, command, snapshot.lastCommand), quotaWaitSummary()].filter(Boolean).join(" · ");
+        $("control-summary").className = control?.pauses?.length ? "notice" : "fine";
+        $("operations").innerHTML = operationsMarkup(snapshot.operations);
+        $("engine-activity").hidden = isExample || !snapshot.engine;
+        if (!isExample && snapshot.engine) renderDisclosures($("engine-activity"), engineActivityMarkup(snapshot.engine, executionStatus), snapshot.run.id);
         $("control-guidance").hidden = isExample;
         $("freshness").textContent =
           `${workflowRefresh.label}\nUpdated ${new Date(snapshot.generatedAt).toLocaleTimeString()}`;
@@ -1587,6 +1761,7 @@
             costStatus(snapshot.recordedUsage),
           ],
         ];
+        $("view-nav").hidden = false;
         $("stats").hidden = view !== "overview";
         $("stages").hidden = view !== "overview";
         $("stats").innerHTML = metrics
@@ -1673,6 +1848,7 @@
         clearTimeout(inspectorTimer);
         inspectorController = inspectorTimer = inspectorData = inspectorKey = null;
         inspectorLoading = false; inspectorAttempt = null; inspectorOffset = 0; inspectorTail = ""; inspectorTranscript = newAgentTranscript();
+        inspectorSkipped = 0; inspectorAttemptChosen = false;
         disclosureViews.delete($("inspector-context")); disclosureViews.delete($("inspector-filesystem"));
       }
       function renderAgentInspector() {
@@ -1719,8 +1895,10 @@
         const text = event.text.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "");
         return `[${event.at || "time not recorded"} · ${event.stream}] ${text}${text.endsWith("\n") ? "" : "\n"}`;
       }
-      function newAgentTranscript() {
-        return { pending: { stdout: { text: "", at: null }, stderr: { text: "", at: null } }, entries: [], nextId: 0, lastRecordedAt: null, activity: null };
+      function newAgentTranscript(skipped = false) {
+        return { pending: { stdout: { text: "", at: null }, stderr: { text: "", at: null } }, entries: [], nextId: 0, lastRecordedAt: null, activity: null,
+          // After skipping history, each stream starts mid-line: drop text up to its first line break.
+          skipPartial: skipped ? { stdout: true, stderr: true } : {} };
       }
       function logValue(value) {
         return typeof value === "string" ? value : value === undefined ? "" : JSON.stringify(value, null, 2);
@@ -1809,7 +1987,14 @@
           if (entry.result && entry.searchTool && /^Error:/.test(entry.output || "")) entry.kind = "error";
           entry = { ...entry, id: prior?.id ?? state.nextId++, at: prior?.at || entry.at, updatedAt: observedAt || entry.at };
           if (entry.text.length > 4000 && entry.kind === "output") entry.folded = true;
-          if (priorIndex >= 0) state.entries[priorIndex] = entry; else state.entries.push(entry);
+          // Place a new entry by its time, so a stderr line that completes late still sits among the stdout lines of its moment.
+          if (priorIndex >= 0) state.entries[priorIndex] = entry;
+          else {
+            const at = Date.parse(entry.at);
+            let index = state.entries.length;
+            if (Number.isFinite(at)) while (index > 0 && Date.parse(state.entries[index - 1].at) > at) index--;
+            state.entries.splice(index, 0, entry);
+          }
           state.activity = { title: entry.title, status: entry.status, at: entry.updatedAt, kind: entry.kind };
 
         };
@@ -1817,8 +2002,14 @@
           const pending = state.pending[event.stream];
           if (!pending) continue;
           if (event.at && Number.isFinite(Date.parse(event.at)) && (!state.lastRecordedAt || Date.parse(event.at) > Date.parse(state.lastRecordedAt))) state.lastRecordedAt = event.at;
+          let text = event.text;
+          if (state.skipPartial?.[event.stream]) {
+            const lineBreak = text.indexOf("\n");
+            if (lineBreak < 0) continue;
+            text = text.slice(lineBreak + 1); state.skipPartial[event.stream] = false;
+          }
           if (!pending.text) pending.at = event.at;
-          pending.text += event.text;
+          pending.text += text;
           let newline;
           while ((newline = pending.text.indexOf("\n")) >= 0) {
             const line = pending.text.slice(0, newline); pending.text = pending.text.slice(newline + 1);
@@ -1866,6 +2057,14 @@
             : `<article class="log-entry ${esc(entry.kind)}">${heading}${body}</article>`;
         }).join("");
       }
+      function finalMessageEntry(state) {
+        return [...(state?.entries || [])].reverse().find(entry => entry.kind === "message" && entry.title !== "Prompt" && entry.text.trim()) || null;
+      }
+      function finalMessageMarkup(entry) {
+        const date = entry.at ? new Date(entry.at) : null;
+        const time = date && Number.isFinite(date.getTime()) ? date.toLocaleTimeString() : "";
+        return `<article class="log-entry message final-message"><span class="log-heading"><strong>Final message</strong><time title="${esc(entry.at || "")}">${esc(time)}</time></span><pre>${esc(entry.text)}</pre></article>`;
+      }
       function transcriptActivity(state, logs, now = Date.now()) {
         if (!logs || logs.mode === "not-recorded") return "No output yet";
         if (logs.nextOffset < logs.chunkCount) return "More history available";
@@ -1884,9 +2083,17 @@
         if (raw) { if ($("inspector-follow").checked) $("inspector-log").scrollTop = $("inspector-log").scrollHeight; return; }
         const scrollTop = host.scrollTop;
         const opened = new Set([...host.querySelectorAll("details[open]")].map(node => node.dataset.logId));
-        host.innerHTML = agentTranscriptMarkup(inspectorTranscript, filter, search) || '<p class="fine">No matching messages in loaded history.</p>';
-        if (inspectorData?.prompt?.text && (!search || inspectorData.prompt.text.toLowerCase().includes(search.toLowerCase())) && ["all", "messages"].includes(filter))
-          host.insertAdjacentHTML("afterbegin", `<details class="log-entry prompt" data-log-id="prompt"><summary>Initial prompt</summary><pre>${esc(inspectorData.prompt.text)}</pre></details>`);
+        const logMarkup = agentTranscriptMarkup(inspectorTranscript, filter, search) || '<p class="fine">No matching messages in loaded history.</p>';
+        const promptMarkup = inspectorData?.prompt?.text && (!search || inspectorData.prompt.text.toLowerCase().includes(search.toLowerCase())) && ["all", "messages"].includes(filter)
+          ? `<details class="log-entry prompt" data-log-id="prompt"><summary>Initial prompt</summary><pre>${esc(inspectorData.prompt.text)}</pre></details>` : "";
+        // A finished agent opens on its final message; the whole log stays one click away.
+        // Only when the end of the history is loaded: an earlier message is not the final one.
+        const final = inspectorData?.logs?.complete === true && inspectorOffset >= (inspectorData.logs.chunkCount ?? 0)
+          && filter === "all" && !search ? finalMessageEntry(inspectorTranscript) : null;
+        host.innerHTML = final
+          ? `${finalMessageMarkup(final)}<details class="full-log" data-log-id="full-log"><summary>Full log: ${num(visible.length)} entries</summary>${promptMarkup}${logMarkup}</details>`
+          : `${promptMarkup}${logMarkup}`;
+        if (inspectorSkipped > 0) host.insertAdjacentHTML("afterbegin", `<p class="fine">Showing the newest output only: ${num(inspectorSkipped)} earlier log part(s) skipped. Choose the attempt again to read from the start.</p>`);
         for (const node of host.querySelectorAll("details")) node.open = opened.has(node.dataset.logId);
         host.scrollTop = $("inspector-follow").checked ? host.scrollHeight : scrollTop;
         if (raw && $("inspector-follow").checked) $("inspector-log").scrollTop = $("inspector-log").scrollHeight;
@@ -1940,7 +2147,7 @@
       function filesystemMarkup(fs) {
         if (!fs) return '<p class="fine">Filesystem allocation not recorded.</p>';
         const usage = {"first-recorded-use":"First recorded use", "reused-across-tasks":"Reused across tasks / waves", "reused-attempt":"Reused for another attempt", "retained-from-parent":"Reused from parent run", "not-recorded":"No execution recorded", unknown:"Allocation history unavailable"}[fs.usage] || "Allocation history unavailable";
-        const imports = {none:"None", "research-frontier":"Accepted research", "negative-review-packet-only":"Review evidence", "full-frontier":"Accepted evidence"}[fs.importedEvidence] || "Not recorded";
+        const imports = {none:"None", "research-frontier":"Accepted research", "negative-review-packet-only":"Review evidence", "full-frontier":"Accepted evidence", "synthesis-summary":"Synthesis summary"}[fs.importedEvidence] || "Not recorded";
         const rows = (fs.uses || []).map(use => `<tr><td>${esc(use.stageId)} / ${esc(use.waveId)}</td><td>${esc(use.taskId)}${use.selected ? " · selected" : ""}</td><td>${num(use.attempt)}</td></tr>`).join("");
         return `<h3>Filesystem</h3><p class="environment-state">${esc(usage)}</p>
           <dl class="identity-list"><dt>Workspace key</dt><dd><code>${esc(fs.workspaceKey)}</code></dd><dt>Configured policy</dt><dd>${esc(workspacePolicy(fs.policy))}</dd><dt>Imported evidence</dt><dd>${esc(imports)}</dd><dt>Owning run</dt><dd><code>${esc(fs.sourceRunId)}</code></dd></dl>
@@ -1964,6 +2171,19 @@
         try {
           const data = await api(inspectorUrl(selection, inspectorAttempt, inspectorOffset), controller.signal);
           if (controller.signal.aborted || inspectorKey !== selectedKey || JSON.stringify(agentInspectionSelection()) !== selectedKey) return;
+          // While following, move to a newer attempt (a retry) unless the operator chose one.
+          if ($("inspector-follow").checked && !inspectorAttemptChosen && inspectorAttempt && data.attempts[0]?.id && data.attempts[0].id !== data.selectedAttempt) {
+            inspectorAttempt = data.attempts[0].id; inspectorOffset = 0; inspectorSkipped = 0; inspectorTail = ""; inspectorTranscript = newAgentTranscript();
+            inspectorTimer = setTimeout(loadAgentInspector, 0);
+            return;
+          }
+          // A finished agent with a long history opens on its newest parts, so its final message shows
+          // without reading everything first. Choosing the attempt again reads from the start.
+          if (data.logs.mode === "captured" && data.logs.complete && !inspectorAttemptChosen && inspectorOffset === 0 && inspectorSkipped === 0 && data.logs.chunkCount > 32) {
+            inspectorSkipped = inspectorOffset = data.logs.chunkCount - 32; inspectorTail = ""; inspectorTranscript = newAgentTranscript(true);
+            inspectorTimer = setTimeout(loadAgentInspector, 0);
+            return;
+          }
           inspectorData = data; inspectorAttempt = data.selectedAttempt;
           $("inspector-attempt").innerHTML = data.attempts.map(a => `<option value="${esc(a.id)}">Attempt ${num(a.attempt)} · ${esc(contextLabel(a.context))} · ${esc(new Date(a.recordedAt).toLocaleString())}</option>`).join("");
           $("inspector-attempt").value = data.selectedAttempt || "";
@@ -1978,10 +2198,11 @@
           inspectorOffset = data.logs.nextOffset;
           appendAgentTranscript(inspectorTranscript, data.logs.events, data.logs.complete && data.logs.nextOffset >= data.logs.chunkCount);
           renderInspectorLog();
-          const captured = data.logs.mode === "captured";
+          const captured = data.logs.mode === "captured", waiting = data.logs.mode === "not-recorded";
           $("inspector-download").disabled = !data.selectedAttempt;
-          $("inspector-follow").disabled = !captured;
-          if (!captured) $("inspector-follow").checked = false;
+          // No output yet is not the end: following keeps checking until the capture starts.
+          $("inspector-follow").disabled = !captured && !waiting;
+          if (!captured && !waiting) $("inspector-follow").checked = false;
           $("inspector-status").textContent = captured
             ? (data.logs.truncated ? "Capture incomplete: some output was not saved." : "")
             : data.logs.mode === "stderr-tail-only" ? "Only diagnostic output was saved for this attempt."
@@ -1990,11 +2211,12 @@
           if (data.selectedAttempt && data.attempts[0]?.id && data.attempts[0].id !== data.selectedAttempt) $("inspector-status").textContent += " A newer attempt is available.";
           $("inspector-more").hidden = !captured || inspectorOffset >= data.logs.chunkCount;
           if (captured && $("inspector-follow").checked && !document.hidden && (inspectorOffset < data.logs.chunkCount || !data.logs.complete))
-            inspectorTimer = setTimeout(loadAgentInspector, inspectorOffset < data.logs.chunkCount ? 0 : 5000);
+            inspectorTimer = setTimeout(loadAgentInspector, inspectorOffset < data.logs.chunkCount ? 0 : 15000);
+          else if (waiting && $("inspector-follow").checked && !document.hidden) inspectorTimer = setTimeout(loadAgentInspector, 15000);
         } catch (error) {
           if (!controller.signal.aborted && inspectorKey === selectedKey) {
             $("inspector-status").textContent = `Could not read agent records: ${error.message}`;
-            if ($("inspector-follow").checked && !document.hidden) inspectorTimer = setTimeout(loadAgentInspector, 5000);
+            if ($("inspector-follow").checked && !document.hidden) inspectorTimer = setTimeout(loadAgentInspector, 15000);
           }
         } finally {
           if (inspectorController === controller) { inspectorLoading = false; $("inspector-more").disabled = false; }
@@ -2023,7 +2245,7 @@
           if (!controller.signal.aborted) $("inspector-status").textContent = `Log download failed: ${error.message}`;
         } finally { if (inspectorKey === selectedKey && inspectorAttempt === attempt) {
           $("inspector-download").disabled = false;
-          if ($("inspector-follow").checked && !document.hidden) inspectorTimer = setTimeout(loadAgentInspector, 5000);
+          if ($("inspector-follow").checked && !document.hidden) inspectorTimer = setTimeout(loadAgentInspector, 15000);
         } }
       }
 
@@ -2161,7 +2383,7 @@
         const pools = discoveryPoolProgress(waves);
         if (!pools.length) return "";
         return '<div><h3>Discovery waves</h3></div>'
-          + pools.map(pool => `<div class="pool-row"><div><strong>${esc(pool.id)}</strong><small>${esc(modelName(pool.model))} · ${esc(pool.provider)}</small></div><div class="pool-waves">`
+          + pools.map(pool => `<div class="pool-row"><div><strong>${esc(pool.id)}</strong><small>${esc(modelName(pool.model))} · ${esc(pool.provider)}</small></div><div class="pool-waves" data-pool="${esc(pool.id)}">`
             + (pool.waves.length ? pool.waves.map(wave => {
               const detail = `${wave.accepted}/${wave.total} accepted${wave.waiting ? ` · ${wave.waiting} awaiting result` : ""}${wave.unresponsive ? ` · ${wave.unresponsive} unresponsive` : ""}${wave.quotaWait ? ` · ${wave.quotaWait} waiting for quota` : ""}${wave.returned ? ` · ${wave.returned} returned` : ""}${wave.other.length ? ` · ${wave.other.join(" · ")}` : ""}`;
               return `<button class="pool-wave ${selectedWave === wave.key ? "selected" : ""}" data-wave="${esc(wave.key)}" data-complete="${wave.accepted === wave.total}" data-unresponsive="${wave.unresponsive > 0}" data-quota-wait="${wave.quotaWait > 0}" title="${esc(detail)}" aria-label="${esc(`${pool.id} · ${wave.label} · ${detail}`)}">${esc(wave.label)}<small>${esc(detail)}</small></button>`;
@@ -2183,10 +2405,12 @@
         const hasUsage = recorded > 0 || task.usage?.modelCalls > 0 || ["accepted", "unavailable"].includes(task.status);
         const usage = noModelCalls ? "No model calls · 0 tokens" : [hasUsage ? `${fmt(recorded)} recorded tokens` : "",
           provisional ? `${fmt(provisional)} provisional tokens` : ""].filter(Boolean).join(" · ") || "Usage not recorded";
-        return `<button class="lane lane-card ${selectedAgent === task.agentId ? "active" : ""}" data-status="${esc(status)}" data-agent="${esc(task.agentId)}" data-task-wave="${esc(waveKey)}" aria-pressed="${selectedAgent === task.agentId}">
+        const problem = taskProblem(task);
+        return `<button class="lane lane-card ${selectedAgent === task.agentId ? "active" : ""}" data-status="${esc(status)}" data-agent="${esc(task.agentId)}" data-task-wave="${esc(waveKey)}" aria-pressed="${selectedAgent === task.agentId}"${problem ? ` title="${esc(problem)}"` : ""}>
           <span class="lane-state">${esc(label)}</span><strong>${esc(assignmentLabel(task))}</strong>
-          <small>${esc(modelName(task.model))} · ${esc(task.role)}</small>
+          <small>${esc(modelName(task.model))} · ${esc(task.role)}${task.lens ? ` · lens ${esc(task.lens)}` : ""}</small>
           ${task.statusDetail ? `<small>${esc(task.statusDetail)}</small>` : ""}
+          ${problem && ["rejected", "blocked", "interrupted"].includes(status) ? `<small class="problem-error">${esc(problem.slice(0, 160))}</small>` : ""}
 
           <small class="lane-time">${timingMarkup(task.timing)}</small><small>${esc(taskTimeLabel(task))}</small>
           <div class="bar ${task.timing?.live && !["unresponsive", "quota-wait"].includes(status) ? "live" : ""}" aria-hidden="true"><span style="width:${Math.min(100, Math.max(0, (elapsedTime(task.timing) ?? 0) / Math.max(1, elapsedTime(waveTiming) ?? 1) * 100))}%"></span></div>
@@ -2200,7 +2424,11 @@
       function renderProgress() {
         const wave = progressWave();
         const waves = snapshot.waves.filter(w => !selectedStage || w.stageId === selectedStage);
+        // Re-rendering resets each row's horizontal scroll: keep where the operator scrolled to.
+        const poolScroll = new Map([...$("pool-progress").querySelectorAll(".pool-waves[data-pool]")].map(row => [row.dataset.pool, row.scrollLeft]));
         $("pool-progress").innerHTML = poolProgressMarkup(waves);
+        for (const row of $("pool-progress").querySelectorAll(".pool-waves[data-pool]"))
+          if (poolScroll.has(row.dataset.pool)) row.scrollLeft = poolScroll.get(row.dataset.pool);
         $("progress-wave").innerHTML = waves.filter(w => $("show-planned").checked || !["pending", "planned", "not-run"].includes(w.status) || key(w) === key(wave || {})).map(w => `<option value="${esc(key(w))}">${esc(w.label)} · ${esc(w.status === "complete" ? "complete" : w.status)}</option>`).join("");
         $("progress-wave").value = wave ? key(wave) : "";
         const tasks = wave?.tasks || [];
@@ -2335,9 +2563,37 @@
           ? `<h3>Completed calls awaiting wave accounting</h3><p class="fine">${fmt(tokens(snapshot.provisionalUsage))} tokens reported provisionally. Kept separate from accepted usage; throughput labels provisional usage explicitly.</p><div class="table-wrap"><table><thead><tr><th>Stage / wave</th><th>Task / model</th><th>Tokens</th><th>Receipt time</th></tr></thead><tbody>${snapshot.provisionalCompletions.map((x) => `<tr><td>${esc(x.stageId)} / ${esc(x.waveId)}</td><td>${esc(x.taskId)} · ${esc(x.model)}</td><td>${fmt(tokens(x.usage))}</td><td>${esc(new Date(x.recordedAt).toLocaleTimeString())}</td></tr>`).join("")}</tbody></table></div>`
           : "";
       }
+      let findingFilter = "all";
+      const FINDING_FILTERS = [
+        ["all", "All"], ["report", "In report"], ["candidate", "Candidate"], ["unresolved", "Unresolved"],
+        ["refuted", "Refuted"], ["verified", "Reached verification"], ["reviewed", "Reached review"],
+      ];
+      function findingReached(f, nodes) {
+        const kinds = new Set((nodes || []).filter(n => f.nodeIds.includes(n.id)).map(n => n.kind));
+        return f.inReport ? "report" : kinds.has("verification") ? "verification" : kinds.has("review") ? "review" : "synthesis";
+      }
+      function findingMatches(f, filter, nodes) {
+        if (filter === "all") return true;
+        if (filter === "report") return f.inReport;
+        if (filter === "verified") return ["report", "verification"].includes(findingReached(f, nodes)) && f.verification.length > 0;
+        if (filter === "reviewed") return findingReached(f, nodes) !== "synthesis";
+        return f.disposition === filter;
+      }
+      // One counting unit everywhere: observations, with the references (groups) they form shown beside them.
+      function findingCount(findings) {
+        return { observations: findings.reduce((total, f) => total + (f.observationIds?.length || 0), 0), references: findings.length };
+      }
+      function findingFiltersMarkup(findings, active, nodes) {
+        return FINDING_FILTERS.map(([id, label]) => {
+          const count = findingCount(findings.filter(f => findingMatches(f, id, nodes)));
+          return `<button type="button" class="chip ${active === id ? "active" : ""}" data-finding-filter="${esc(id)}" aria-pressed="${active === id}">${esc(label)} ${num(count.observations)} obs · ${num(count.references)} refs</button>`;
+        }).join(" ");
+      }
       function renderLineage() {
+        $("finding-filters").innerHTML = findingFiltersMarkup(snapshot.findings, findingFilter, snapshot.nodes);
         const query = $("finding-search").value.toLowerCase(),
           findings = snapshot.findings
+            .filter((f) => findingMatches(f, findingFilter, snapshot.nodes))
             .filter((f) =>
               `${f.id} ${f.label} ${f.contributors.join(" ")}`
                 .toLowerCase()
@@ -2537,14 +2793,47 @@
           renderReportDocument();
         } catch (error) {
           if (error.name !== "AbortError" && reportController === controller)
-            $("report-status").textContent = "Report could not be loaded. Use Reload report to try again.";
+            $("report-status").textContent = `Report could not be loaded: ${error.message} Use Reload report to try again.`;
         }
       }
       function renderReportDocument() {
         $("report-content").replaceChildren();
         const name = $("report-file").value;
-        if (reportData && Object.hasOwn(reportData.files, name))
-          $("report-content").append(documentElement(reportData, name, $("report-raw").checked));
+        if (!reportData || !Object.hasOwn(reportData.files, name)) return;
+        const element = documentElement(reportData, name, $("report-raw").checked);
+        if (!$("report-raw").checked && $("report-sort").checked) sortReportBySeverity(element);
+        $("report-content").append(element);
+      }
+      const severityRank = { critical: 0, high: 1, medium: 2, low: 3, informational: 4, info: 4 };
+      function sectionSeverity(nodes) {
+        for (const node of nodes) {
+          const match = /(?:^|\n)\s*Severity:\s*([A-Za-z]+)/.exec(node.textContent || "");
+          if (match) return severityRank[match[1].toLowerCase()] ?? 5;
+        }
+        return 5;
+      }
+      // Reorders each run of consecutive "Report item" sections, most severe first; ties keep
+      // the report's order, and every other section stays where the reporter put it.
+      function sortReportBySeverity(element) {
+        const sections = []; let current = null;
+        for (const node of [...element.children]) {
+          if (node.tagName === "H2") sections.push(current = { heading: node, nodes: [node] });
+          else if (current) current.nodes.push(node);
+        }
+        let run = [];
+        const flush = () => {
+          if (run.length > 1) {
+            const anchor = run.at(-1).nodes.at(-1).nextSibling;
+            for (const section of [...run].sort((a, b) => a.rank - b.rank))
+              for (const node of section.nodes) element.insertBefore(node, anchor);
+          }
+          run = [];
+        };
+        for (const section of sections) {
+          if (/^Report item\b/i.test(section.heading.textContent.trim())) run.push({ ...section, rank: sectionSeverity(section.nodes.slice(1)) });
+          else flush();
+        }
+        flush();
       }
       let handoverData = null, handoverKey = null, handoverController = null, handoverRunId = null, handoverDataKey = null;
       function resetHandovers() {
@@ -2643,6 +2932,7 @@
       function loadExample() {
         stopRequests();
         isExample = true;
+        syncExampleButton();
         snapshot = exampleSnapshot();
         resetSelection();
         cursor = null;
@@ -2968,6 +3258,7 @@
         } else if (d.source) openSource(d.source);
       });
       document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && $("source-dialog").open) { $("source-dialog").close(); return; }
         if (
           (e.key === "Enter" || e.key === " ") &&
           e.target.matches('svg [role="button"]')
@@ -2980,6 +3271,7 @@
         stopRequests();
         snapshot = null;
         isExample = false;
+        syncExampleButton();
         resetSelection();
         $("stats").replaceChildren();
         $("stages").replaceChildren();
@@ -2993,7 +3285,7 @@
         $("notice").textContent = "Reading saved runs from this Worker.";
         listRuns();
       }
-      $("example").addEventListener("click", showExample);
+      $("example").addEventListener("click", () => (isExample ? connect() : showExample()));
       $("refresh").addEventListener("click", () =>
         isExample
           ? loadExample()
@@ -3023,7 +3315,17 @@
       setInterval(updateClocks, 1000);
       $("report-file").addEventListener("change", renderReportDocument);
       $("report-raw").addEventListener("change", renderReportDocument);
+      $("report-sort").addEventListener("change", renderReportDocument);
       $("report-retry").addEventListener("click", loadReport);
+      $("report-download").addEventListener("click", () => {
+        const name = $("report-file").value;
+        if (!reportData || !snapshot || !Object.hasOwn(reportData.files, name)) return;
+        // The saved document exactly as accepted, not the rendered or reordered view.
+        const url = URL.createObjectURL(new Blob([reportData.files[name]], { type: "text/markdown;charset=utf-8" }));
+        const a = document.createElement("a"); a.href = url;
+        a.download = `swarm-${snapshot.run.id.replace(/[^a-z0-9._-]/gi, "_")}-${name.replace(/[^a-z0-9._-]/gi, "_")}`;
+        a.click(); URL.revokeObjectURL(url);
+      });
       $("source-raw").addEventListener("change", renderSource);
       $("source-file").addEventListener("change", renderSource);
       $("runs").addEventListener("change", () => {
@@ -3036,9 +3338,16 @@
         render();
       });
       $("finding-search").addEventListener("input", renderLineage);
+      $("finding-filters").addEventListener("click", event => {
+        const button = event.target.closest("[data-finding-filter]");
+        if (!button) return;
+        findingFilter = button.dataset.findingFilter;
+        renderLineage();
+      });
       $("inspector-attempt").addEventListener("change", () => {
         inspectorController?.abort(); clearTimeout(inspectorTimer); inspectorLoading = false;
         inspectorAttempt = $("inspector-attempt").value || null; inspectorOffset = 0; inspectorTail = ""; inspectorTranscript = newAgentTranscript(); inspectorData = null;
+        inspectorSkipped = 0; inspectorAttemptChosen = true;
         $("inspector-context").textContent = "Reading selected session…";
         $("inspector-filesystem").textContent = "Reading selected workspace…";
         $("inspector-prompt").textContent = "";
@@ -3048,9 +3357,22 @@
         void loadAgentInspector();
       });
       $("inspector-more").addEventListener("click", () => { void loadAgentInspector(); });
-      $("inspector-latest").addEventListener("click", () => {
-        $("inspector-follow").checked = true; void loadAgentInspector();
+      function followInspector() {
+        // A page already loading would make loadAgentInspector a no-op: restart from the same offset.
+        $("inspector-follow").checked = true;
+        inspectorController?.abort(); clearTimeout(inspectorTimer); inspectorLoading = false;
+        void loadAgentInspector();
         $("inspector-transcript").scrollTop = $("inspector-transcript").scrollHeight;
+      }
+      $("inspector-latest").addEventListener("click", followInspector);
+      $("inspector-newest").addEventListener("click", () => {
+        const count = inspectorData?.logs?.mode === "captured" ? inspectorData.logs.chunkCount : 0;
+        // Each request reads up to 32 log parts (agentLogPartsPerRead): start with the last 32, not the whole history.
+        if (count - 32 > inspectorOffset) {
+          inspectorSkipped = inspectorOffset = count - 32; inspectorTail = ""; inspectorTranscript = newAgentTranscript(true);
+          renderInspectorLog();
+        }
+        followInspector();
       });
       $("inspector-transcript").addEventListener("scroll", () => {
         const host = $("inspector-transcript");
@@ -3098,6 +3420,10 @@
         reportController?.abort();
         performanceController?.abort();
         stopRequests();
+      });
+      $("source-dialog").addEventListener("click", (e) => {
+        const dialog = e.currentTarget, box = dialog.getBoundingClientRect();
+        if (e.target === dialog && (e.clientX < box.left || e.clientX > box.right || e.clientY < box.top || e.clientY > box.bottom)) dialog.close();
       });
       $("source-dialog").addEventListener("close", () =>
         sourceController?.abort(),

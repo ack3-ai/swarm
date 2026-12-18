@@ -228,6 +228,31 @@ describe('runtime release deployment config', () => {
     }
   })
 
+  it('adds the Codex login renewal setting and its key binding only when it is on', () => {
+    const root = mkdtempSync(join(tmpdir(), 'ack3-runtime-renewal-'))
+    roots.push(root)
+    const declarationPath = join(root, 'runtime.json')
+    const workersPath = join(root, 'workers.json')
+    writeFileSync(declarationPath, JSON.stringify({
+      schemaVersion: 1, id: 'runtime-a', frameworkCommit: 'a'.repeat(40),
+      workerService: 'swarm-runtime-a', workflowName: 'ack3-audit-workflow-a',
+      containerImageDigest: `sha256:${'b'.repeat(64)}`,
+    }))
+    writeFileSync(workersPath, JSON.stringify({ 'runtime-a': 'swarm-runtime-a' }))
+    const render = (extra: Record<string, string>) => {
+      execFileSync('node', ['tools/render-runtime-config.mjs', declarationPath], { cwd: engine, env: environment(workersPath, extra), stdio: 'pipe' })
+      return JSON.parse(readFileSync(runtimeOutput, 'utf8'))
+    }
+    const off = render({})
+    expect(off.vars).not.toHaveProperty('ACK3_CODEX_LOGIN_RENEWAL')
+    expect(off.secrets_store_secrets.map((item: { binding: string }) => item.binding)).not.toContain('ACK3_CODEX_LOGIN_KEY')
+    const on = render({ ACK3_CODEX_LOGIN_RENEWAL: 'on' })
+    expect(on.vars.ACK3_CODEX_LOGIN_RENEWAL).toBe('on')
+    expect(on.secrets_store_secrets).toContainEqual({ binding: 'ACK3_CODEX_LOGIN_KEY', store_id: 'c'.repeat(32), secret_name: 'swarm-codex-login-key' })
+    expect(() => render({ ACK3_CODEX_LOGIN_RENEWAL: 'yes' })).toThrow()
+    expect(() => render({ ACK3_CODEX_LOGIN_RENEWAL: 'on', ACK3_CODEX_WORKSPACE_ID: '' })).toThrow()
+  })
+
   it('renders runtimes and the front door without a Codex login when none is configured', () => {
     const root = mkdtempSync(join(tmpdir(), 'ack3-runtime-no-codex-'))
     roots.push(root)

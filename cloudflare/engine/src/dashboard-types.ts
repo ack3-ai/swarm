@@ -81,6 +81,8 @@ export interface DashboardWaveTask {
   model: string
   provider: string
   role: string
+  /** The lens dealt to a research task, in releases with lenses. */
+  lens?: string
   required?: boolean
   status: 'pending' | 'awaiting-result' | 'returned' | 'accepted' | 'rejected' | 'blocked' | 'paused' | 'unavailable' | 'interrupted' | 'not-run' | 'unknown'
   statusDetail?: string
@@ -175,10 +177,16 @@ export interface DashboardSnapshot {
   run: DashboardRun
   control?: { revision: number; pauses: readonly import('./run-commands.js').RunCommandScope[];
     lastOutcome: { commandId: string; status: string; detail?: string } | null;
-    blockedTasks: readonly { taskId: string; category: string; message: string }[] }
+    blockedTasks: readonly { taskId: string; category: string; message: string }[]
+    /** The operator's close of discovery, once applied. */
+    discoveryClose?: { stageId: string; commandId: string; revision: number }
+    /** Present only when the release holds discovery at its limits. */
+    discoveryLimitAction?: 'hold' }
   commandStatus?: { kind: 'recorded'; commandId: string; action: string;
     status: import('./run-command-journal.js').RunOperationStatus | 'waiting' | 'superseded'; revision: number }
     | { kind: 'unavailable' } | null
+  /** The last applied command, when the saved state reflects the journal's newest one: what it did and why. */
+  lastCommand?: { commandId: string; action: string; reason?: string; scope?: import('./run-commands.js').RunCommandScope } | null
   executionStatus?: RunStatus | 'incomplete' | 'unknown' | 'paused'
   timing?: DashboardTiming
   throughput?: DashboardThroughput | null
@@ -201,5 +209,6 @@ export interface DashboardSnapshot {
     inFlightTokensKnown: false
   }
   limitations: string[]
+  /** Saved engine steps and running agents, so time between agents is not a blank. */
+  engine?: import('./dashboard-engine-activity.js').DashboardEngineActivity
 }
-

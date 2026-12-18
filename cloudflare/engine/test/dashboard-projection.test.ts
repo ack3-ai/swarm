@@ -341,6 +341,15 @@ describe('read-only dashboard projection', () => {
     expect(result.waves[2]?.tasks[0]).not.toHaveProperty('researcher')
   })
 
+  it('shows the sealed lens of a research task and none elsewhere', () => {
+    const saved = structuredClone(definition)
+    Object.assign(saved.stages[0]!.waves[0]!.tasks[0]!, { promptKind: 'research',
+      research: { wave: 0, researcher: 1, role: 'researcher', buildsOn: 'none', laneScratchPath: '/fixture', lens: 'edge-values' } })
+    const result = buildDashboardSnapshot(state(), saved, emptyLive, at)
+    expect(result.waves[0]?.tasks[0]).toMatchObject({ lens: 'edge-values' })
+    expect(result.waves[0]?.tasks[1]).not.toHaveProperty('lens')
+  })
+
   it('shows every current lane before the barrier seals without promoting provisional output', () => {
     const input = state({ cursor: { stageIndex: 0, waveIndex: 0 }, artifacts: [artifact('a')] })
     const result = buildDashboardSnapshot(input, definition, { ...emptyLive, entries: [receipt('b'), receipt('b')] }, at)
@@ -420,6 +429,26 @@ describe('read-only dashboard projection', () => {
       definition, emptyLive, minute(15))
     expect(rejected.waves[0]?.tasks[0]).toMatchObject({ status: 'rejected', lastAttempt: 1,
       rejectedAttempts: 3, timing: { elapsedMs: 240_000, live: false } })
+  })
+
+  it('shows a fork\'s restarted attempt as running and returned, not as the parent\'s rejection', () => {
+    // The fork keeps the wave's original start, so the parent's attempt-2 rejection is still "current".
+    const input = state({ cursor: admission.cursor, waveAdmission: { ...admission, admittedAt: minute(0) },
+      rejectedAttempts: [rejection('a', { attempt: 2, rejectedAt: minute(2) })],
+      inFlightAgentAttempts: [{ ...admission, taskId: 'a', attempt: 1, promptDigest: 'fork-prompt',
+        freshContext: true, continuationMode: 'new', sessionId: null, admittedAt: minute(10) }] })
+    expect(buildDashboardSnapshot(input, definition, emptyLive, minute(15)).waves[0]?.tasks[0])
+      .toMatchObject({ status: 'awaiting-result', rejectedAttempts: 1,
+        // The live attempt's own clock, and what happened before it.
+        timing: { startedAt: minute(10), elapsedMs: 300_000, live: true },
+        statusDetail: `Failed in an earlier run (attempt 2 at ${minute(2)}); running again as attempt 1` })
+    const returned = buildDashboardSnapshot({ ...input, inFlightAgentAttempts: [] }, definition, { ...emptyLive,
+      entries: [receipt('a', { promptDigest: 'fork-prompt', attempt: 1, recordedAt: minute(14) })] }, minute(15))
+    expect(returned.waves[0]?.tasks[0]?.status).toBe('returned')
+    // An in-flight record older than the last rejection is not the newest attempt.
+    const stale = buildDashboardSnapshot({ ...input, inFlightAgentAttempts: [{ ...input.inFlightAgentAttempts![0]!, admittedAt: minute(1) }] },
+      definition, emptyLive, minute(15))
+    expect(stale.waves[0]?.tasks[0]?.status).toBe('rejected')
   })
 
   it('shows an admitted retry as pending and stops its clock when the run terminates', () => {

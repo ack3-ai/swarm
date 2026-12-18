@@ -1,5 +1,6 @@
 import { AUDIT_STAGES, type AuditStageKind, type PromptCatalog, type ScratchCaptureLimits, type StagePrompts } from '../contracts.js'
 import { RECON_INSTRUCTION_KEYS } from '../recon.js'
+import { STEERING_PROMPT_KEYS } from '../steering.js'
 
 // Plain default instructions. A prompt file's "instructions" section replaces any
 // of these for its releases; the sealed release keeps the complete set.
@@ -119,6 +120,117 @@ export const DEFAULT_RESEARCH_DELTA = [
 ].join(' ')
 /** Optional so releases sealed without it keep their exact prompts; new releases always seal it. */
 export const RESEARCH_DELTA_INSTRUCTION_KEYS = ['researchDelta'] as const
+/** Shown after the search instructions; a prompt file may replace it with `instructions.searchFollowUp`. */
+export const DEFAULT_SEARCH_FOLLOW_UP = [
+  'For each lead or observation you set aside, refute or narrow after a search, write one line in your Markdown report that starts with "Search follow-up:".',
+  'On that line, say what the search results showed and what you then checked or tested in the code because of them, or why nothing in them applied.',
+  'Write this line only in the report, not in the JSON hand-off.',
+  'Write no such line if you made no search.',
+].join(' ')
+/** Optional so releases sealed without it keep their exact prompts; new releases always seal it. */
+export const SEARCH_FOLLOW_UP_INSTRUCTION_KEYS = ['searchFollowUp'] as const
+/** Shown to the reporter only; a prompt file may replace it with `instructions.reportSeverity`. */
+export const DEFAULT_REPORT_SEVERITY = [
+  'Under each "## Report item" heading, write one line that starts with "Severity:" followed by exactly one of',
+  'Critical, High, Medium, Low or Informational, for example "Severity: High".',
+  'Write this line only in finding-draft.md, not in the JSON hand-off.',
+].join(' ')
+/** Optional so releases sealed without it keep their exact prompts; new releases always seal it. */
+export const REPORT_SEVERITY_INSTRUCTION_KEYS = ['reportSeverity'] as const
+/** Where a gap-hunting coverage task finds synthesis's summary (coverageMode "gap-hunter"). */
+export const SYNTHESIS_SUMMARY_DIRECTORY = '/workspace/accepted/synthesis'
+export const SYNTHESIS_SUMMARY_FILES = ['candidates.md', 'coverage.md', 'frontier.md'] as const
+/** Shown to the coverage task in gap-hunter mode only; a prompt file may replace it with `instructions.coverageGapHunter`. */
+export const DEFAULT_COVERAGE_GAP_HUNTER = [
+  `Discovery's findings are already grouped into candidates in ${SYNTHESIS_SUMMARY_DIRECTORY}/candidates.md.`,
+  `${SYNTHESIS_SUMMARY_DIRECTORY}/coverage.md says what discovery covered, and ${SYNTHESIS_SUMMARY_DIRECTORY}/frontier.md lists its open questions.`,
+  'Do not re-test or re-report those candidates. Hunt for vulnerabilities that are not on that list:',
+  'start with the open questions and with code that coverage.md does not cover.',
+].join(' ')
+/** Sealed only with coverageMode "gap-hunter", so other releases keep their exact catalog. */
+export const COVERAGE_GAP_HUNTER_INSTRUCTION_KEYS = ['coverageGapHunter'] as const
+/** Research prompt line with researchTimeBudgetMinutes; a prompt file may replace it with `instructions.timeBudget`. */
+export const DEFAULT_TIME_BUDGET = [
+  'Time budget: about {{MINUTES}} minutes for this task. Run ack3-time-left between steps.',
+  'When it says to wrap up, start no new leads: write up what you found, record open leads with what is left to test,',
+  'and submit.',
+].join(' ')
+/** Sealed only with researchTimeBudgetMinutes, so other releases keep their exact catalog. */
+export const TIME_BUDGET_INSTRUCTION_KEYS = ['timeBudget'] as const
+/** The verifier's ranking with verificationTopReferences ({{TOP}}); a prompt file may replace it with
+ * `instructions.verificationDepth`. Releases sealed before it render the earlier built-in text. */
+export const DEFAULT_VERIFICATION_DEPTH = [
+  'Depth before breadth: rank the assigned references by likely severity first (Critical, then High, then Medium, then',
+  'the rest); only among references of the same severity, rank by how directly one test could settle them. Give the top',
+  '{{TOP}} a real test each before you look at the rest: build the target (reuse a build that is already in the workspace),',
+  'exercise the path the claim describes, with its input or tampering, and record fresh-execution with the command and its',
+  'result. When the path needs a part outside the audited code (a token, oracle or external contract), mock that part as',
+  'the claim describes it and say so in the evidence; never skip a severe reference because its test needs a mock. One',
+  'test that settles a strong reference is worth more than a source reading of many. Check the other references after',
+  'that, by reading the source if time is short.',
+].join(' ')
+/** Sealed with verificationTopReferences in new releases, so earlier releases keep their exact prompts. */
+export const VERIFICATION_DEPTH_INSTRUCTION_KEYS = ['verificationDepth'] as const
+/** Shown to tasks of a pool with an advisor; a prompt file may replace it with `instructions.advisor`. */
+export const DEFAULT_ADVISOR = [
+  'Advisor: a stronger model answers your questions in this task (at most {{USES}}). Run',
+  '`ack3-advise "question" --file path:START-END` (the --file part is optional and may repeat; it attaches those lines).',
+  'The advisor sees only your question, the attached lines and the start of these instructions, not the rest of your work,',
+  'so make the question self-contained. Ask when a decision matters and you are unsure: whether a lead is exploitable,',
+  'what would refute it, or what to test next. If it says it is unavailable, continue on your own; never wait for it.',
+].join(' ')
+/** The advisor's own instructions; a prompt file may replace them with `instructions.advisorSystem`. */
+export const DEFAULT_ADVISOR_SYSTEM = [
+  'You advise an agent that is doing a security review. Answer its question directly and concisely: your assessment,',
+  'the reasoning that matters, and the concrete next check (which code to read, which test to run). Say what you',
+  'cannot judge from the text you were given. Do not write the agent\'s report for it.',
+].join(' ')
+/** Sealed only when a pool has an advisor, so other releases keep their exact catalog. */
+export const ADVISOR_INSTRUCTION_KEYS = ['advisor', 'advisorSystem'] as const
+/** The verifier's fact questions with computedSeverity; a prompt file may replace it with `instructions.severityFacts`. */
+export const DEFAULT_SEVERITY_FACTS = [
+  'Severity is computed from facts, not chosen. In every outcome, fill severityFacts with what you established, and in its',
+  'evidence say why each answer holds, with file references:',
+  'inBaseVersion: "yes" if the same defect is already in the base version (audit-scope diffs), "no" if this change',
+  'introduced it, "not-a-diff-audit" otherwise.',
+  'reachableInDeployment: "no" if the deployment or configuration lacks the route, token or setting the attack needs.',
+  'whoCanTrigger: "anyone", "normal-user", "privileged-role" (an admin or other privileged account) or "only-the-victim"',
+  "(it needs the victim's own mistake).",
+  'documentedAsIntended: "yes" if the docs or a code comment say the code is meant to work this way.',
+  'impact: "stolen-funds", "locked-funds", "takeover" (an attacker takes over the system, its admin rights or its accounting),',
+  '"unusable" (the system cannot be used as intended), "disruption" (minor, or needs an',
+  'admin), "leftover-funds" (only funds outside normal use, such as leftovers or mistaken transfers), "wrong-record" (a wrong event, view or quote value)',
+  'or "none".',
+  'loss, the value the affected users or the protocol lose: "large" (most of the funds at risk, or a large amount),',
+  '"moderate" (a clear part of them), "small" (a small but real amount), "negligible" (dust or rounding) or "none".',
+  'conditions, outside the attacker\'s control: "none", "realistic" (particular states or external conditions that do',
+  'occur) or "rare" (unusual states or outside events that seldom happen).',
+  'adminRecoverable: "yes" if an admin can recover the loss or restore the function.',
+].join(' ')
+/** The reporter's rule with computedSeverity; a prompt file may replace it with `instructions.computedSeverityReport`. */
+export const DEFAULT_COMPUTED_SEVERITY_REPORT = [
+  'Severity is computed by Swarm from the verifier\'s facts, in /workspace/results/computed-severity.md. Under each',
+  '"## Report item" heading, write one line "Severity: <severity>" with exactly that severity; an item that names several',
+  'references takes the highest. A reference the table marks "Not reported" is not a report item: list it under one',
+  '"## Not reported" heading with the reason given. Write the Severity line only in finding-draft.md, not in the JSON hand-off.',
+].join(' ')
+/** Sealed only with computedSeverity, so other releases keep their exact catalog. */
+export const COMPUTED_SEVERITY_INSTRUCTION_KEYS = ['severityFacts', 'computedSeverityReport'] as const
+export const RESEARCH_TIME_BUDGET_LIMITS = { min: 5, max: 1440 } as const
+/** First prompt of synthesis, negative review, verification and reporting, whose hand-off file starts as a
+ * template (submissionTemplate); a prompt file may replace it with `instructions.handoffPrefilled`. */
+export const DEFAULT_HANDOFF_PREFILLED = [
+  '{{SUBMISSION_FILE}} is already pre-filled with this shape: one entry for each item you must answer, with the IDs',
+  'and known values filled in and your fields left empty. Fill in those fields in that file and keep every entry;',
+  'do not start a new file.',
+].join(' ')
+/** Optional so releases sealed without it keep their exact prompts; new releases always seal it. */
+export const HANDOFF_PREFILLED_INSTRUCTION_KEYS = ['handoffPrefilled'] as const
+/** Shown above a research task's lens; a prompt file may replace it with `instructions.lensIntro`. */
+export const DEFAULT_LENS_INTRO = 'Lens for this task: read the target mainly from the angle below. '
+  + 'Other researchers use other angles. Still record any vulnerability you find outside it.'
+/** Instructions sealed only with lenses. */
+export const LENS_INSTRUCTION_KEYS = ['lensIntro'] as const
 
 export function validateStages(value: unknown): asserts value is readonly AuditStageKind[] {
   if (Array.isArray(value) && value.includes('recon') && (value.lastIndexOf('recon') !== 0 || value[1] !== 'discovery')) {
@@ -166,7 +278,17 @@ export function promptFileInstructions(value: unknown): PromptCatalog {
       && !(POC_INSTRUCTION_KEYS as readonly string[]).includes(key)
       && !(SUBMIT_CHECK_INSTRUCTION_KEYS as readonly string[]).includes(key)
       && !(RESEARCH_DELTA_INSTRUCTION_KEYS as readonly string[]).includes(key)
-      && !(RECON_INSTRUCTION_KEYS as readonly string[]).includes(key)) {
+      && !(SEARCH_FOLLOW_UP_INSTRUCTION_KEYS as readonly string[]).includes(key)
+      && !(REPORT_SEVERITY_INSTRUCTION_KEYS as readonly string[]).includes(key)
+      && !(COVERAGE_GAP_HUNTER_INSTRUCTION_KEYS as readonly string[]).includes(key)
+      && !(TIME_BUDGET_INSTRUCTION_KEYS as readonly string[]).includes(key)
+      && !(ADVISOR_INSTRUCTION_KEYS as readonly string[]).includes(key)
+      && !(VERIFICATION_DEPTH_INSTRUCTION_KEYS as readonly string[]).includes(key)
+      && !(COMPUTED_SEVERITY_INSTRUCTION_KEYS as readonly string[]).includes(key)
+      && !(HANDOFF_PREFILLED_INSTRUCTION_KEYS as readonly string[]).includes(key)
+      && !(LENS_INSTRUCTION_KEYS as readonly string[]).includes(key)
+      && !(RECON_INSTRUCTION_KEYS as readonly string[]).includes(key)
+      && !(STEERING_PROMPT_KEYS as readonly string[]).includes(key)) {
       throw new TypeError(`unknown instruction: ${key}`)
     }
     if (typeof text !== 'string' || text.trim() === '') throw new TypeError(`instruction ${key} must be non-empty text`)

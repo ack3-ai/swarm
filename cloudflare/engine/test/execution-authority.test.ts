@@ -6,7 +6,7 @@ import { reserveNativeLaunch } from '../src/native-launch-authority.js'
 import { runStateKey } from '../src/run-state-pointer.js'
 import type { AgentRequest } from '../src/contracts.js'
 import { afterEach, expect, it, vi } from 'vitest'
-import { ExecutionAuthorityStore, taskExecutionIdentity, type ExecutionAuthority } from '../src/execution-authority.js'
+import { ExecutionAuthorityStore, taskExecutionIdentity, unsettledTaskLaunch, type ExecutionAuthority } from '../src/execution-authority.js'
 import { ROUTING_SCHEMA_SQL } from '../src/routing-schema.js'
 import { sqliteD1 } from './support/sqlite-d1.js'
 import { CloudflareRunStore, stateWriter } from '../src/cloudflare-storage.js'
@@ -484,6 +484,17 @@ it('refuses an obsolete state pointer before reserving any native work', async (
   expect(await f.store.admitLaunch(owner, 'task-a', '2'.repeat(64), launchPointer)).toBe(true)
   await f.store.settleLaunch(owner, '2'.repeat(64), '3'.repeat(64))
   await expect(f.store.admitLaunch(owner, 'task-a', '2'.repeat(64), launchPointer)).rejects.toThrow('authority')
+})
+
+it('lets a retry of the same task reserve only after the earlier launch is settled', async () => {
+  const f = fixture(), owner = authority()
+  await f.running(owner)
+  expect(await f.store.admitLaunch(owner, 'task-a', '2'.repeat(64), launchPointer)).toBe(true)
+  // The retry has a new request digest; the first attempt's claim is still open.
+  await expect(f.store.admitLaunch(owner, 'task-a', '4'.repeat(64), launchPointer)).rejects.toThrow(unsettledTaskLaunch)
+  // A process that exited without a result is settled by its exit receipt.
+  await f.store.settleLaunch(owner, '2'.repeat(64), '3'.repeat(64))
+  expect(await f.store.admitLaunch(owner, 'task-a', '4'.repeat(64), launchPointer)).toBe(true)
 })
 
 it.each(['prompt', 'model', 'session', 'tools', 'missing-digest', 'removed-attempt'] as const)(

@@ -1,6 +1,6 @@
 import { resolveUsageEvidence } from './usage-evidence.js'
 import { copyState } from './state-copy.js'
-import { canonicalJson, sha256 } from './canonical.js'
+import { canonicalJson, sameCanonicalJson, sha256 } from './canonical.js'
 import type { ArtifactRecord, ArtifactReference, RunState, SealedCheckpoint } from './contracts.js'
 import { assertCurrentExecutionFormat, type SavedStateReference } from './run-state-pointer.js'
 import type { SourceFence } from './source-fence.js'
@@ -27,7 +27,9 @@ export type StageForkSourceInput = ForkBoundary & {
  * state and seals. Older source records belong to their own app/exporter. */
 export async function resolveStageForkSource(input: Omit<StageForkSourceInput, 'readArtifact' | 'readInputs' | 'stageId' | 'checkpointDigest' | 'sourceFrontier'> & ForkBoundary) {
   assertSavedStateReference(input.source)
-  const source = copyState(await input.read.stateAt(input.source.runId, input.source.state))
+  // Read-only here: the machine below takes its own copy and the result is copied, so another
+  // full copy of a long audit's state (tens of MB with its checkpoints) only costs memory.
+  const source = await input.read.stateAt(input.source.runId, input.source.state)
   if (source.runId !== input.source.runId || source.stateGeneration !== input.source.state.generation
     || await sha256(source) !== input.source.state.digest) throw new Error('source state differs')
   assertCurrentExecutionFormat(source)
@@ -58,7 +60,7 @@ export async function resolveStageForkSource(input: Omit<StageForkSourceInput, '
   if (checkpoint === undefined && input.sourceFrontier !== true) throw new RunCommandRejected('fork-frontier-unavailable', 'boundary is not owned by this source version; select its original source')
   if (checkpoint !== undefined) {
     const archived = await input.read.checkpoint(checkpoint.digest)
-    if (canonicalJson(archived) !== canonicalJson(checkpoint)) throw new Error('source checkpoint bytes differ')
+    if (!sameCanonicalJson(archived, checkpoint)) throw new Error('source checkpoint bytes differ')
     await machine.verifyCheckpoint(checkpoint)
   }
   const body = checkpoint?.body, frontier = input.sourceFrontier === true ? source : body!
@@ -68,16 +70,22 @@ export async function resolveStageForkSource(input: Omit<StageForkSourceInput, '
       || stage.kind === 'discovery' && waveIndex !== 0)) throw new RunCommandRejected('fork-frontier-unavailable', 'source boundary is not settled')
   const artifacts = input.sourceFrontier === true ? source.artifacts : body!.acceptedArtifacts
   const waveReceipts = frontier.waveReceipts, stageEndReceipts = frontier.stageEndReceipts
-  if (canonicalJson(source.artifacts.slice(0, artifacts.length)) !== canonicalJson(artifacts)
-    || canonicalJson(source.waveReceipts.slice(0, waveReceipts.length)) !== canonicalJson(waveReceipts)
-    || canonicalJson(source.stageEndReceipts.slice(0, stageEndReceipts.length)) !== canonicalJson(stageEndReceipts)) throw new Error('source changed its sealed prefix')
+  if (!sameCanonicalJson(source.artifacts.slice(0, artifacts.length), artifacts)
+    || !sameCanonicalJson(source.waveReceipts.slice(0, waveReceipts.length), waveReceipts)
+    || !sameCanonicalJson(source.stageEndReceipts.slice(0, stageEndReceipts.length), stageEndReceipts)) throw new Error('source changed its sealed prefix')
   assertAmendmentFrontier(previous.body.definition, next.body.definition, frontier.cursor)
   const discoveryScheduler = stage.kind === 'discovery' && frontier.discoveryScheduler?.stageId === stage.id
     ? amendDiscoveryProgress(previous.body.definition, next.body.definition, frontier.discoveryScheduler) : undefined
   const selected = { artifacts, rejectedAttempts: frontier.rejectedAttempts, availabilityBoundaries: frontier.availabilityBoundaries }
   const initial = { releaseDigest: next.digest, definitionDigest: await sha256(next.body.definition) }
   const availability = await importAvailabilityContext(selected, executionConfiguration(source), previous.body.definition, initial, machine.importedAvailability)
-  return copyState({ source, sourceReference: input.source, sourceFence: input.sourceFence,
+  // The saved-work archive keeps only these source fields; copying the whole state here held a
+  // second copy of it through the artifact reads and the archive write.
+  const { runId, rootRunId, experimentId, executionAuthority, runtimeRelease, status, updatedAt,
+    rootCreatedAt, modelStartedAt, budget, releaseDigest } = source
+  return copyState({ source: { runId, rootRunId, experimentId, ...(executionAuthority === undefined ? {} : { executionAuthority }),
+    ...(runtimeRelease === undefined ? {} : { runtimeRelease }), status, updatedAt, rootCreatedAt, modelStartedAt, budget, releaseDigest },
+    sourceReference: input.source, sourceFence: input.sourceFence,
     release: next, checkpoint, checkpointOwner: input.source, boundary: forkBoundary(input), stageIndex, waveIndex,
     artifacts, rejectedAttempts: source.rejectedAttempts, waveReceipts, stageEndReceipts, availabilityBoundaries: frontier.availabilityBoundaries, availability,
     discoveryWaits: [...machine.importedDiscoveryWaits, ...discoveryWaits(previous.body.definition, selected)],

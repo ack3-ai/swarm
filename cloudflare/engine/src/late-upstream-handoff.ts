@@ -1,3 +1,4 @@
+import { withEstimatedCost } from './cost-estimate.js'
 import type { AgentRequest, AgentResult, ProviderUsage } from './contracts.js'
 import type { AgentExecutionReceipt } from './agent-execution-receipt.js'
 import { canonicalJson } from './canonical.js'
@@ -9,7 +10,7 @@ import { validateAgentResult } from './protocol-validation.js'
 import { AgentAttemptFailure, PermanentRunFailure } from './run-errors.js'
 import { readSubmission } from './submission.js'
 import { capturedBundlePath } from './poc-handoff.js'
-import { SUBMIT_CHECK_UNFINISHED } from './submission-check.js'
+import { SUBMIT_CHECK_UNFINISHED, validSubmitCheckReport } from './submission-check.js'
 
 function attemptUsage(result: AgentExecutionReceipt): ProviderUsage {
   return {
@@ -87,6 +88,25 @@ function exhaustedUpstreamHandoff(request: AgentRequest, result: AgentExecutionR
 }
 
 /**
+ * The agent ran `ack3-submit` on exactly its final files and the check passed, and only then did the
+ * agent process fail (for example on a last model call). Its finished work enters the normal validation
+ * instead of being discarded with the failed attempt. Any provider, any attempt.
+ */
+export function passedSubmissionBeforeFailure(
+  request: AgentRequest,
+  result: AgentExecutionReceipt,
+  expectedRequestDigest: string,
+): boolean {
+  return request.task.submitCheck === true
+    && result.requestDigest === expectedRequestDigest
+    && result.exitCode !== 0
+    && validSubmitCheckReport(result.submitCheck)
+    && result.submitCheck.done
+    && result.submitCheck.issues.length === 0
+    && hasOnlyExpectedOutputs(request, result)
+}
+
+/**
  * A model process may finish its exact handoff before its final upstream turn
  * times out. The execution receipt remains failure evidence; this predicate
  * only decides whether its request-bound files may enter the normal result
@@ -139,11 +159,25 @@ async function acceptedAgentResult(request: AgentRequest, result: AgentExecution
 
 export async function agentResultFromExecutionReceipt(
   request: AgentRequest,
-  result: AgentExecutionReceipt,
+  receipt: AgentExecutionReceipt,
   expectedRequestDigest: string,
-  executionSuccess = result.exitCode === 0,
+  executionSuccess = receipt.exitCode === 0,
   observeCandidate?: (fields: Readonly<Record<string, unknown>>) => void,
 ): Promise<AgentResult> {
+  // The stored receipt stays exact; only the recorded usage gets the estimate.
+  const result = withEstimatedCost(receipt, request.task.connection?.costRates)
+  if (passedSubmissionBeforeFailure(request, result, expectedRequestDigest)) {
+    let candidate: AgentResult | undefined
+    try { candidate = await acceptedAgentResult(request, result) } catch (error) {
+      if (!(error instanceof AgentAttemptFailure)) throw error
+    }
+    // Kept only when it passes the full validation, exactly as a successful attempt would have to.
+    if (candidate !== undefined && (await validateAgentResult(request.task, candidate, request.visibleArtifacts)).length === 0) {
+      observeCandidate?.({ runId: request.runId, taskId: request.task.id, attempt: request.attempt,
+        requestDigest: expectedRequestDigest, exitCode: result.exitCode, kept: 'passed-submission-before-failure' })
+      return candidate
+    }
+  }
   const unavailableReason = request.task.providerClass === 'additive' && request.task.optional === true
     ? classifyDeepSeekUnavailability(result)
     : null
@@ -207,10 +241,13 @@ export async function agentResultFromExecutionReceipt(
     // A provider or transport failure waits and does not count as an attempt (P2-06).
     const providerTransient = providerTransientSignature(request, result) ?? undefined
     if (request.task.providerClass === 'additive') {
+      const noModelRequest = (result.providerRequests ?? []).length === 0 && result.inputTokens === 0
+        && result.outputTokens === 0 && result.providerHttpStatus === undefined
       throw new AgentAttemptFailure(additiveFailureMessage(result), {
         usage: attemptUsage(result),
         includeDiagnosticsInRepair: providerDiagnosticsAreAgentActionable(result),
         ...(providerTransient === undefined ? {} : { providerTransient }),
+        ...(noModelRequest ? { noModelRequest } : {}),
       })
     }
     throw new AgentAttemptFailure(`sandbox agent failed (${result.exitCode}): ${result.stderr.slice(-2_000)}`, {

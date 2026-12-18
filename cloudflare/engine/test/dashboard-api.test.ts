@@ -88,8 +88,12 @@ describe('authorized read-only monitoring routes', () => {
     expect(await (await test.request('/v1/monitor/runs/run-a')).json()).toMatchObject({
       commandStatus: { kind: 'recorded', commandId: 'next', status: 'waiting', revision: 2 },
     })
-    test.first.mockResolvedValueOnce(await commandRow('audit-a', 1, 'prior', 'pause', 'applied'))
-    expect(await (await test.request('/v1/monitor/runs/run-a')).json()).toMatchObject({ commandStatus: null })
+    test.first.mockResolvedValueOnce(await commandRow('audit-a', 1, 'prior', 'pause', 'applied',
+      { reason: 'hold after discovery', scope: { kind: 'stage', stageId: 'synthesis' } }))
+    expect(await (await test.request('/v1/monitor/runs/run-a')).json()).toMatchObject({ commandStatus: null,
+      lastCommand: { commandId: 'prior', action: 'pause', reason: 'hold after discovery', scope: { kind: 'stage', stageId: 'synthesis' } } })
+    test.first.mockResolvedValueOnce(await commandRow('audit-a', 2, 'next', 'pause', 'waiting'))
+    expect(await (await test.request('/v1/monitor/runs/run-a')).json()).toMatchObject({ lastCommand: null })
   })
 
   it('labels a missing saved command row unavailable', async () => {
@@ -178,7 +182,7 @@ describe('authorized read-only monitoring routes', () => {
       test.workflowStatus.mockImplementationOnce(() => new Promise((_, reject) => { rejectStatus = reject }))
       let returned = false
       const pending = test.request('/v1/monitor/runs/run-a').then(response => { returned = true; return response })
-      await vi.advanceTimersByTimeAsync(1_999)
+      await vi.advanceTimersByTimeAsync(4_999)
       expect(returned).toBe(false)
       await vi.advanceTimersByTimeAsync(1)
       const response = await pending

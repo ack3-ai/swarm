@@ -22,7 +22,7 @@ import type {
   ReleasePackageBody,
   RunCursor, RunState, RuntimeRelease, SealedCheckpoint,
 } from './contracts.js'
-import { CloudflareRunStore, R2ArtifactStore, stateWriter } from './cloudflare-storage.js'
+import { CloudflareRunStore, coordinatorStateLimitBytes, R2ArtifactStore, stateWriter } from './cloudflare-storage.js'
 import { canonicalJson, sha256 } from './canonical.js'
 import { containerReadinessCommand } from './container-readiness.js'
 import { RunMachine } from './machine.js'
@@ -114,7 +114,8 @@ export class ExperimentCoordinator extends DurableObject<Env> {
   async alarm(): Promise<void> {
     await new RunControlDelivery<CoordinatorDeliveryMarker>(this.ctx.storage).alarm(marker =>
       'kind' in marker && marker.kind === 'launch' ? this.deliverLaunch(marker)
-        : 'kind' in marker && marker.kind === 'completed' ? deliverCompletedRun(marker, this.env) : deliverRunControl(marker, this.env))
+        : 'kind' in marker && marker.kind === 'completed' ? deliverCompletedRun(marker, this.env)
+          : deliverRunControl(marker, this.env, { maxStateBytes: coordinatorStateLimitBytes }))
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -124,7 +125,7 @@ export class ExperimentCoordinator extends DurableObject<Env> {
     try {
       const controls = url.pathname.match(/^\/audits\/([a-z0-9][a-z0-9._-]{0,99})\/commands(?:\/([a-z0-9][a-z0-9._-]{0,99}))?$/)
       if (controls !== null) return await runControlResponse(request,
-        new CloudflareRunStore(this.env.PACKAGES, this.env.ARTIFACTS, this.env.INDEX),
+        new CloudflareRunStore(this.env.PACKAGES, this.env.ARTIFACTS, this.env.INDEX, { maxStateBytes: coordinatorStateLimitBytes }),
         this.env.INDEX, experimentId, controls[1]!, controls[2],
         marker => new RunControlDelivery(this.ctx.storage).register(marker),
         command => requestSavedWorkExport(this.env, command))
@@ -529,7 +530,7 @@ export class AuditWorkflow extends WorkflowEntrypoint<Env, AuditWorkflowPayload>
     }
     if (state.status !== 'running' || !sameCursor(state.cursor, expectedCursor)) return this.progress(state)
     const release = await store.getRelease(state.releaseDigest)
-    const machine = await RunMachine.fromState(release.body.definition, state, digest => store.getRelease(digest), store.executionSources())
+    const machine = await RunMachine.fromState(release.body.definition, state, digest => store.getRelease(digest), store.executionSources({ shared: true }))
     const provider = new SandboxAgentProvider(this.env)
     const pendingCheckpoints: SealedCheckpoint[] = []
     let checkpointsPublished = false
@@ -614,7 +615,7 @@ export class AuditWorkflow extends WorkflowEntrypoint<Env, AuditWorkflowPayload>
       }
       const release = await store.getRelease(state.releaseDigest)
       const persist = await stateWriter(store, state)
-      const machine = await RunMachine.fromState(release.body.definition, state, digest => store.getRelease(digest), store.executionSources())
+      const machine = await RunMachine.fromState(release.body.definition, state, digest => store.getRelease(digest), store.executionSources({ shared: true }))
       await machine.fail(error instanceof Error ? error.message : String(error))
       const failed = machine.view()
       await persist(failed)
@@ -642,7 +643,7 @@ export class AuditWorkflow extends WorkflowEntrypoint<Env, AuditWorkflowPayload>
     const cleanup = await settleTerminalControlsAndDispose(state,
       new RunCommandJournal(this.env.INDEX, state.rootRunId), () =>
       disposeTerminalWorkspaces(new SandboxAgentProvider(this.env), definition, state,
-      { loadRelease: digest => store.getRelease(digest), loadExecution: store.executionSources(),
+      { loadRelease: digest => store.getRelease(digest), loadExecution: store.executionSources({ shared: true }),
       loadOwnedWorkspaces: current => verifiedCleanupWorkspaces(this.env, current),
       }))
     console.log(canonicalJson({
@@ -702,7 +703,9 @@ async function dashboardWorkflowStatus(runId: string, state: RunState, env: Env)
   if (retired !== null) return retired.workflow
   const router = new RuntimeRouter(env)
   const runtimeRelease = pinnedRuntime(state.runtimeRelease)
-  const response = await router.fetch(runtimeRelease, `/internal/runtime/audit-runs/${runId}`)
+  // The dashboard already holds the state; ask the runtime for the Workflow status only.
+  // The full run read loads the whole state in the runtime, next to the running Workflow.
+  const response = await router.fetch(runtimeRelease, `/internal/runtime/audit-workflows/${runId}`)
   const body = await runtimeResponseBody(response)
   return body.workflow ?? null
 }
@@ -744,8 +747,8 @@ export default {
     try {
       if (engineRole(env) === 'front-door' && request.method === 'POST'
         && url.pathname === '/v1/runtime-slots/rotations') {
-        const body = await request.json<{ intent?: string }>()
-        return json(await store.lockOldestIdleRuntimeSlot(body.intent ?? ''), 201)
+        const body = await request.json<{ intent?: string, slotId?: string }>()
+        return json(await store.lockOldestIdleRuntimeSlot(body.intent ?? '', body.slotId), 201)
       }
       const rotationReadMatch = url.pathname.match(
         /^\/v1\/runtime-slots\/rotations\/([0-9a-f-]{36})$/i,

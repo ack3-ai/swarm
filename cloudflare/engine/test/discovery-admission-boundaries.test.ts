@@ -56,11 +56,14 @@ it('does not accept old global discovery recovery then produce an invalid checkp
   const checkpoint = saved.checkpoints.at(-1)!
   expect(checkpoint.body.discoveryScheduler).toBeUndefined()
   expect(checkpoint.body.cursor).toEqual({ stageIndex: 1, waveIndex: 1 })
+  // A required discovery lane that uses all its attempts fails the run (an optional lane would drop out).
   const fail = { async run(request: any) {
-    if (request.task.providerClass === 'additive')
+    if (request.task.providerClass !== 'additive' && request.wave.id.startsWith('wave-'))
       throw new AgentAttemptFailure('synthetic exhausted no output', { includeDiagnosticsInRepair: false })
     return base.run(request)
   } }
+  // A required lane has three attempts: two waves retry it, the third fails the run.
+  await runNextWave({ definition: body.definition, machine, artifactStore: store, provider: fail })
   await runNextWave({ definition: body.definition, machine, artifactStore: store, provider: fail })
   await expect(runNextWave({ definition: body.definition, machine, artifactStore: store, provider: fail })).rejects.toThrow('synthetic exhausted no output')
   await machine.fail('synthetic source failure')

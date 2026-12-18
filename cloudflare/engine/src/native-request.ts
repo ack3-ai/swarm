@@ -27,6 +27,9 @@ export function executionRequestBody(request: AgentRequest, workspaceId: string)
     ...(request.task.subagents === undefined ? {} : { subagents: request.task.subagents }),
     expectedFiles: [...request.task.output.requiredFiles, ...(request.optionalOutputFiles ?? [])],
     ...(request.commandTimeoutMs === undefined ? {} : { commandTimeoutMs: request.commandTimeoutMs }),
+    // Only with an advisor: its policy and instructions; the runner holds its tokens, never the agent.
+    ...(request.task.advisor === undefined || request.advisorInstructions === undefined ? {}
+      : { advisor: { ...request.task.advisor, instructions: request.advisorInstructions } }),
     ...(scratchCapture === undefined ? {} : { scratchCapture }),
     // Only with submitCheck: the runner reruns `ack3-submit` after the model run.
     ...(request.task.submitCheck === true ? { submitCheck: true as const } : {}),

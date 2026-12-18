@@ -171,16 +171,16 @@ describe('private agent prompt and log reader', () => {
   })
 
   it('pages immutable captured chunks and accepts passive-capture cursor metadata without inventing output', async () => {
-    const { input } = await setup(true, 9)
+    const { input } = await setup(true, 33)
     const first = await readDashboardAgent(input)
     expect(first.prompt.status).toBe('recorded')
-    expect(first.logs).toMatchObject({ mode: 'captured', nextOffset: 8, chunkCount: 9, complete: true, truncated: false })
-    expect(first.logs.events).toHaveLength(8)
+    expect(first.logs).toMatchObject({ mode: 'captured', nextOffset: 32, chunkCount: 33, complete: true, truncated: false })
+    expect(first.logs.events).toHaveLength(32)
     expect(first.logs.events[0]?.text).toContain('<script>')
-    const last = await readDashboardAgent({ ...input, attempt: first.selectedAttempt, offset: 8 })
+    const last = await readDashboardAgent({ ...input, attempt: first.selectedAttempt, offset: 32 })
     expect(last.logs.events).toHaveLength(1)
-    expect(last.logs.nextOffset).toBe(9)
-    await expect(readDashboardAgent({ ...input, offset: 10 })).rejects.toThrow('cursor exceeds')
+    expect(last.logs.nextOffset).toBe(33)
+    await expect(readDashboardAgent({ ...input, offset: 34 })).rejects.toThrow('cursor exceeds')
   })
 
   it('refuses foreign attempts and corrupted chunks instead of following arbitrary R2 paths', async () => {

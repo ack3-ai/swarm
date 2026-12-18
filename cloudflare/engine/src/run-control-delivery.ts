@@ -57,8 +57,34 @@ export function assertCoordinatorDelivery(value: unknown): asserts value is Coor
 
 const prefix = 'run-control-delivery:'
 const cursorKey = 'run-control-delivery-cursor'
+/** A delivery attempt that began but never returned: the isolate was reset
+ * mid-delivery (for example, out of memory while loading a large run state). */
+const inFlightPrefix = 'run-control-in-flight:'
+/** Deliveries set aside after repeated abrupt deaths, kept for inspection. */
+export const setAsidePrefix = 'run-control-set-aside:'
+export const controlDeliveryMaxAbruptFailures = 3
+/** A delivery that keeps failing with the same error, for example a run pinned
+ * to a runtime version that no longer exists, is set aside after this many
+ * failures in a row spanning at least this long (at 30 s, about an hour). */
+const repeatedErrorPrefix = 'run-control-repeated-error:'
+export const controlDeliveryMaxSameErrors = 20
+export const controlDeliverySameErrorWindowMs = 60 * 60_000
 export const controlDeliveryRetryMs = 30_000
 export const controlDeliverySliceSize = 8
+interface InFlight { abruptFailures: number }
+interface RepeatedError { error: string; failures: number; firstFailedAt: string }
+export interface SetAsideDelivery<Marker> {
+  marker: Marker; setAsideAt: string
+  /** Set aside after attempts that never returned. */
+  abruptFailures?: number
+  /** Set aside after attempts that kept failing with this same error. */
+  sameErrorFailures?: number; error?: string; firstFailedAt?: string
+}
+
+function errorSignature(error: unknown): string {
+  const text = error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+  return text.slice(0, 500)
+}
 const keyFor = (marker: CoordinatorDeliveryMarker) => 'kind' in marker && marker.kind === 'launch'
   ? `${prefix}${marker.auditId}:launch:${marker.requestDigest}` : 'kind' in marker && marker.kind === 'completed'
   ? `${prefix}${marker.auditId}:completed:${marker.source.runId}` : `${prefix}${marker.auditId}:${marker.commandId}`
@@ -99,7 +125,24 @@ export class RunControlDelivery<Marker extends CoordinatorDeliveryMarker = RunCo
       if (page.size === 0) { await tx.delete(cursorKey); await tx.deleteAlarm(); return page }
       await tx.put(cursorKey, [...page.keys()].at(-1)!)
       await armEarlier(tx, Date.now() + controlDeliveryRetryMs)
-      return page
+      // An in-flight record left by an earlier alarm means that attempt never
+      // returned: the isolate was reset during delivery. Retrying such a
+      // delivery forever resets the isolate forever, so set it aside after a
+      // few abrupt deaths in a row. A normal return, settled or not, clears it.
+      const due = new Map<string, Marker>()
+      for (const [key, marker] of page) {
+        const previous = await tx.get<InFlight>(`${inFlightPrefix}${key}`)
+        const abruptFailures = previous === undefined ? 0 : previous.abruptFailures + 1
+        if (abruptFailures >= controlDeliveryMaxAbruptFailures) {
+          await tx.put(`${setAsidePrefix}${key}`, { marker, abruptFailures, setAsideAt: new Date().toISOString() } satisfies SetAsideDelivery<Marker>)
+          await tx.delete(key); await tx.delete(`${inFlightPrefix}${key}`); await tx.delete(`${repeatedErrorPrefix}${key}`)
+          console.log(canonicalJson({ schemaVersion: 1, kind: 'run-control-set-aside', key, reason: 'abrupt', failures: abruptFailures }))
+          continue
+        }
+        await tx.put(`${inFlightPrefix}${key}`, { abruptFailures } satisfies InFlight)
+        due.set(key, marker)
+      }
+      return due
     })
     await Promise.all([...markers].map(async ([key, marker]) => {
       try {
@@ -107,14 +150,40 @@ export class RunControlDelivery<Marker extends CoordinatorDeliveryMarker = RunCo
         // Own delivery until it settles. An observation timeout does not cancel
         // the RPC and would allow the next alarm to start an overlapping copy.
         const settled = await deliver(marker)
-        if (!settled) return
         await this.storage.transaction(async tx => {
+          await tx.delete(`${inFlightPrefix}${key}`)
+          await tx.delete(`${repeatedErrorPrefix}${key}`)
+          if (!settled) return
           const current = await tx.get<Marker>(key)
           if (current !== undefined && canonicalJson(current) === canonicalJson(marker)) await tx.delete(key)
         })
-      } catch {
+      } catch (cause) {
         // An error does not revoke a command or its RPC.
-        // Retry the same identity; the shared journal/state CAS reconciles it.
+        // Retry the same identity; the shared journal/state CAS reconciles it,
+        // unless the same error has repeated for long enough to be permanent.
+        const error = errorSignature(cause), now = new Date()
+        await this.storage.transaction(async tx => {
+          await tx.delete(`${inFlightPrefix}${key}`)
+          const previous = await tx.get<RepeatedError>(`${repeatedErrorPrefix}${key}`)
+          const record: RepeatedError = previous?.error === error
+            ? { error, failures: previous.failures + 1, firstFailedAt: previous.firstFailedAt }
+            : { error, failures: 1, firstFailedAt: now.toISOString() }
+          // Log a new error once, so a stuck command shows why in the Worker log while it is retried.
+          if (record.failures === 1) console.log(canonicalJson({ schemaVersion: 1, kind: 'run-control-delivery-failed', key, error }))
+          if (record.failures < controlDeliveryMaxSameErrors
+            || now.getTime() - Date.parse(record.firstFailedAt) < controlDeliverySameErrorWindowMs) {
+            await tx.put(`${repeatedErrorPrefix}${key}`, record)
+            return
+          }
+          await tx.delete(`${repeatedErrorPrefix}${key}`)
+          const current = await tx.get<Marker>(key)
+          if (current === undefined || canonicalJson(current) !== canonicalJson(marker)) return
+          await tx.put(`${setAsidePrefix}${key}`, { marker, sameErrorFailures: record.failures, error,
+            firstFailedAt: record.firstFailedAt, setAsideAt: now.toISOString() } satisfies SetAsideDelivery<Marker>)
+          await tx.delete(key)
+          console.log(canonicalJson({ schemaVersion: 1, kind: 'run-control-set-aside', key,
+            reason: 'same-error', failures: record.failures, error }))
+        }).catch(() => {})
       }
     }))
     await this.storage.transaction(async tx => {

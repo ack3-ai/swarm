@@ -1,7 +1,7 @@
 import type { SourceFence } from './source-fence.js'
 import { forkBoundary, type ForkBoundary } from './run-commands.js'
 import { addBudget, assertBudgetShape } from './execution-budget.js'
-import { canonicalJson, deepClone, sha256 } from './canonical.js'
+import { canonicalJson, deepClone, sameCanonicalJson, sha256 } from './canonical.js'
 import type { ArtifactRecord, RejectedAttempt, RunState, WaveAdmission, DiscoveryCohortAdmission } from './contracts.js'
 import type { ExecutionAuthority } from './execution-authority.js'
 import { initialTaskOccurrences } from './task-occurrences.js'
@@ -11,6 +11,7 @@ import type { ExecutionSourceLoader } from './execution-lineage.js'
 import type { ReleaseLoader } from './execution-releases.js'
 import { validateReleasePackage } from './validation.js'
 import { frozenAdmissionArtifacts } from './frozen-inputs.js'
+import { copyState } from './state-copy.js'
 import type { SavedStateReference } from './run-state-pointer.js'
 import type { SavedWorkSeed } from './saved-work.js'
 
@@ -26,7 +27,9 @@ export type StageForkSeed = SavedWorkSeed
  * acquire execution identities in the new audit; legacy owners are not invented. */
 export async function bindStageForkSeed(seed: StageForkSeed, authority: ExecutionAuthority, load: ReleaseLoader): Promise<StageForkSeed> {
   if (seed.boundary.sourceFrontier !== true) return seed
-  seed = deepClone(seed); authority = deepClone(authority)
+  // copyState shares immutable strings; structuredClone would duplicate every
+  // imported research text (most of a large fork's memory).
+  seed = copyState(seed); authority = deepClone(authority)
   const configuration = { releaseDigest: seed.release.digest, definitionDigest: await sha256(seed.release.body.definition) }
   const convert = async <T extends WaveAdmission | DiscoveryCohortAdmission>(admission: T): Promise<T> => {
     const digest = admission.configuration?.releaseDigest ?? seed.source.releaseDigest
@@ -82,7 +85,7 @@ export async function bindStageForkSeed(seed: StageForkSeed, authority: Executio
 /** The exemption is exact seed membership, never a stage/model/foreign-ID test. */
 export function assertStageForkSelection(seed: Pick<StageForkSeed, 'artifacts' | 'rejectedAttempts' | 'waveReceipts' | 'stageEndReceipts' | 'availabilityBoundaries' | 'stageIndex' | 'waveIndex' | 'release' | 'source'>, state: Pick<RunState,
   'artifacts' | 'rejectedAttempts' | 'waveReceipts' | 'stageEndReceipts' | 'availabilityBoundaries' | 'cursor' | 'rootCreatedAt' | 'modelStartedAt' | 'journal' | 'budget'>): void {
-  const samePrefix = <T>(actual: readonly T[], expected: readonly T[]) => canonicalJson(actual.slice(0, expected.length)) === canonicalJson(expected)
+  const samePrefix = <T>(actual: readonly T[], expected: readonly T[]) => sameCanonicalJson(actual.slice(0, expected.length), expected)
   if (!samePrefix(state.artifacts, seed.artifacts) || !samePrefix(state.rejectedAttempts, seed.rejectedAttempts)
     || !samePrefix(state.waveReceipts, seed.waveReceipts)
     || !samePrefix(state.stageEndReceipts, seed.stageEndReceipts)

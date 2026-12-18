@@ -1,3 +1,4 @@
+import { withEstimatedCost } from './cost-estimate.js'
 import type { AgentRequest } from './contracts.js'
 import type { AgentExecutionReceipt } from './agent-execution-receipt.js'
 import type { LiveCompletion } from './dashboard-types.js'
@@ -12,10 +13,11 @@ const count = (value: unknown): value is number => finite(value) && Number.isSaf
 export async function receiptMonitoringMetadata(
   request: Pick<AgentRequest, 'attempt' | 'promptDigest'> & {
     stage: { id: string }; wave: { id: string }
-    task: Pick<AgentRequest['task'], 'id' | 'model' | 'providerClass' | 'backend'>
+    task: Pick<AgentRequest['task'], 'id' | 'model' | 'providerClass' | 'backend' | 'connection'>
   },
-  receipt: AgentExecutionReceipt,
+  exact: AgentExecutionReceipt,
 ): Promise<Record<string, string>> {
+  const receipt = withEstimatedCost(exact, request.task.connection?.costRates)
   const value: LiveCompletion = {
     requestDigest: receipt.requestDigest,
     stageId: request.stage.id,

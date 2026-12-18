@@ -7,7 +7,7 @@ import { resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { canonicalJson, sha256 } from '../src/canonical.js'
 import { compileExperimentConfig } from './support/compile-config.js'
-import { SandboxAgentProvider } from '../src/sandbox-provider.js'
+import { documentTextNote, SandboxAgentProvider } from '../src/sandbox-provider.js'
 import manifest from './fixtures/audit0-hello-vault.json' with { type: 'json' }
 
 vi.mock('../src/agent-sandbox-client.js', () => ({ getAgentSandbox: vi.fn() }))
@@ -85,6 +85,41 @@ it('notes an optional baseline build in the workspace facts', async () => {
   expect((await run(required)).status).toBe(0)
   expect(readFileSync(resolve(required.root, 'control', 'workspace-environment.md'), 'utf8'))
     .not.toContain('baseline build is optional')
+})
+
+describe('document text copies in the workspace notes', () => {
+  it('names the copies in the prepared workspace notes only when the source had documents', async () => {
+    const plain = fixture(['true'])
+    expect((await run(plain)).status).toBe(0)
+    expect(readFileSync(resolve(plain.root, 'control', 'workspace-environment.md'), 'utf8')).not.toContain('doc-text')
+    const withDocuments = fixture(['true'])
+    mkdirSync(resolve(withDocuments.root, 'doc-text'))
+    writeFileSync(resolve(withDocuments.root, 'doc-text', 'INDEX.md'), '# Document text copies\n')
+    expect((await run(withDocuments)).status).toBe(0)
+    const notes = readFileSync(resolve(withDocuments.root, 'control', 'workspace-environment.md'), 'utf8')
+    expect(notes).toContain(`\n${documentTextNote}\nResources:`)
+    expect(documentTextNote).toBe('Text copies of the PDF, Word, Excel, PowerPoint and OpenDocument files in the source are in '
+      + '/workspace/doc-text/ (same path plus .md; see INDEX.md). To read a document you get later, run `ack3-read <file>`.')
+  })
+
+  it('names them in the notes the Worker writes for a release without a preparation profile', async () => {
+    const definition = compileExperimentConfig(manifest).definition
+    expect(definition.target.runtime.workspacePreparation).toBeUndefined()
+    for (const documents of [false, true]) {
+      const provider = new SandboxAgentProvider({ ACK3_CODEX_AUTH_JSON: 'synthetic', ACK3_CODEX_WORKSPACE_ID: 'synthetic' } as any)
+      Object.assign(provider, { runs: { getRelease: async () => ({ body: { definition } }) } })
+      const writes = new Map<string, string>()
+      const sandbox = {
+        mkdir: async () => {}, writeFile: async (path: string, content: string) => { writes.set(path, content) },
+        exists: async (path: string) => ({ success: true,
+          exists: path.includes('/source-tree-') || (documents && path === '/workspace/doc-text/INDEX.md') }),
+        exec: async () => ({ success: true, stdout: '{"valid":true}', stderr: '' }),
+      }
+      await (provider as any).prepareSandbox(sandbox, { releaseDigest: 'a'.repeat(64), task: { providerClass: 'core', promptKind: 'research' } })
+      const notes = writes.get('/control/workspace-environment.md')!
+      expect(notes.includes(`\n${documentTextNote}\nResources:`), String(documents)).toBe(documents)
+    }
+  })
 })
 
 it('never marks a failed command ready and rejects profile or source mutation', async () => {
@@ -460,6 +495,14 @@ describe('a failed preparation command is retried in place (E10)', () => {
     expect(setup.putWorkspacePreparationFailure.mock.calls[0]?.[0].content).toContain('registry timeout on try 3')
     expect(setup.files.has(failurePath)).toBe(true)
     expect(setup.files.has(`/workspace/private/workspace-preparation-failure-${digestB}.try-2.json`)).toBe(true)
+  })
+
+  it('prepares the preflight workspace before the preflight commands run', async () => {
+    const setup = await retrySetup([true])
+    const preflight = { ...setup.request, task: { id: 'preflight', providerClass: 'deterministic', promptKind: 'preflight' } }
+    await (setup.provider as any).prepareSandbox(setup.sandbox, preflight, digestB)
+    expect(setup.tries()).toBe(1)
+    expect(setup.commands.some(command => command.includes('ack3-prepare-workspace'))).toBe(true)
   })
 
   it('does not retry a failure without a failure file, or once the first try began over 10 minutes ago', async () => {

@@ -50,3 +50,59 @@ test('Codex quota probe uses native initialize/read protocol, bounds errors and 
     assert.equal(unknown.exhausted, false)
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
+
+// Claude SDK 0.3.304 sends rate_limit_info with top-level status, resetsAt and rateLimitType but no top-level
+// utilization; the per-window values sit in an undeclared unifiedWindows map (seen live, round 4).
+const fiveHour = now / 1000 + 3_600, sevenDay = now / 1000 + 86_400
+const liveInfo = (status = 'allowed', extra = {}) => ({ status, resetsAt: fiveHour, rateLimitType: 'five_hour',
+  unifiedWindows: { five_hour: { utilization: 0.67, resetsAt: fiveHour }, seven_day: { utilization: 0.21, resetsAt: sevenDay } }, ...extra })
+
+test('Claude readings fill usedPercent from unifiedWindows and add every other window', () => {
+  const limits = claudeSubscriptionLimits(liveInfo(), at)
+  assert.deepEqual(limits, { provider: 'claude', observedAt: at, exhausted: false, windows: [
+    { name: 'five_hour', usedPercent: 0.67 * 100, resetsAt: '2026-10-20T13:00:00.000Z' },
+    { name: 'seven_day', usedPercent: 0.21 * 100, resetsAt: '2026-10-21T12:00:00.000Z' },
+  ] })
+  assert.ok(validSubscriptionLimits(limits))
+  // A top-level utilization still wins for the rateLimitType window.
+  assert.equal(claudeSubscriptionLimits(liveInfo('allowed', { utilization: 0.5 }), at).windows[0].usedPercent, 50)
+  // Without a top-level reset, a reading that is not a rejection takes the window's own reset.
+  assert.equal(claudeSubscriptionLimits(liveInfo('allowed', { resetsAt: undefined }), at).windows[0].resetsAt, '2026-10-20T13:00:00.000Z')
+  // unifiedWindows is undeclared, so untrusted: bad names are skipped, bad values become null, at most 16 windows.
+  const odd = claudeSubscriptionLimits({ status: 'allowed', rateLimitType: 'five_hour', unifiedWindows: {
+    five_hour: { utilization: 1.5, resetsAt: 'soon' }, 'bad name!': { utilization: 0.1 }, extra: 'x',
+    ...Object.fromEntries(Array.from({ length: 30 }, (_, index) => [`w${index}`, { utilization: 0.1 }])) } }, at)
+  assert.deepEqual(odd.windows.slice(0, 3), [{ name: 'five_hour', usedPercent: null, resetsAt: null },
+    { name: 'extra', usedPercent: null, resetsAt: null }, { name: 'w0', usedPercent: 0.1 * 100, resetsAt: null }])
+  assert.equal(odd.windows.length, 16)
+  assert.ok(validSubscriptionLimits(odd))
+  for (const unifiedWindows of [null, [], 'x', 5]) {
+    assert.deepEqual(claudeSubscriptionLimits({ status: 'allowed', rateLimitType: 'five_hour', unifiedWindows }, at).windows,
+      [{ name: 'five_hour', usedPercent: null, resetsAt: null }])
+  }
+})
+
+test('the Claude quota wait reads the same rejection and reset as before', () => {
+  // The parser before unifiedWindows support, kept here as the reference for what claude-runner.mjs reads.
+  const percent = value => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100
+  const before = info => {
+    const used = typeof info?.utilization === 'number' ? info.utilization * 100 : null
+    return { exhausted: info?.status === 'rejected', windows: info?.rateLimitType ? [{ name: info.rateLimitType,
+      usedPercent: percent(used) ? used : null,
+      resetsAt: typeof info.resetsAt === 'number' ? new Date(info.resetsAt * 1000).toISOString() : null }] : [] }
+  }
+  // claude-runner.mjs: rejected = limits.exhausted ? { resetAt: Date.parse(limits.windows[0]?.resetsAt ?? '') } : null
+  const wait = limits => limits.exhausted ? Date.parse(limits.windows[0]?.resetsAt ?? '') : null
+  const shapes = [liveInfo('rejected'), liveInfo('allowed'), liveInfo('allowed_warning'),
+    liveInfo('rejected', { resetsAt: undefined }), liveInfo('rejected', { rateLimitType: undefined }),
+    liveInfo('rejected', { rateLimitType: undefined, resetsAt: undefined }), liveInfo('rejected', { utilization: 1 }),
+    { status: 'rejected' }, { status: 'rejected', resetsAt: fiveHour, rateLimitType: 'seven_day' }, undefined, null]
+  for (const info of shapes) {
+    const limits = claudeSubscriptionLimits(info, at)
+    assert.equal(limits.exhausted, before(info).exhausted)
+    assert.ok(Object.is(wait(limits), wait(before(info))), JSON.stringify(info))
+    if (limits.exhausted) assert.deepEqual({ ...limits.windows[0], usedPercent: null }, before(info).windows[0] === undefined
+      ? { usedPercent: null } : { ...before(info).windows[0], usedPercent: null })
+  }
+  assert.equal(wait(claudeSubscriptionLimits(liveInfo('rejected'), at)), fiveHour * 1000)
+})

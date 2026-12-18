@@ -54,6 +54,8 @@ export class AgentAttemptFailure extends Error {
   readonly nativeTerminalCustody: NativeTerminalCustodyEvidence | undefined
   /** Set when the receipt shows a provider or transport failure (see provider-backoff.ts). */
   readonly providerTransient: string | undefined
+  /** The attempt ended before it sent any model request: the container or the agent CLI failed to start. */
+  readonly noModelRequest: boolean
 
   constructor(message: string, options?: ErrorOptions & {
     usage?: ProviderUsage
@@ -61,6 +63,7 @@ export class AgentAttemptFailure extends Error {
     nativeTransport?: NativeTransportEvidence
     nativeTerminalCustody?: NativeTerminalCustodyEvidence
     providerTransient?: string
+    noModelRequest?: boolean
   }) {
     super(message, options)
     this.name = 'AgentAttemptFailure'
@@ -69,6 +72,7 @@ export class AgentAttemptFailure extends Error {
     this.nativeTransport = options?.nativeTransport
     this.nativeTerminalCustody = options?.nativeTerminalCustody
     this.providerTransient = options?.providerTransient
+    this.noModelRequest = options?.noModelRequest ?? false
   }
 }
 

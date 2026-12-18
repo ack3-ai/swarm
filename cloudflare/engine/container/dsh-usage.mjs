@@ -1,3 +1,7 @@
+// A provider route outage (the gateway has no live route for the model, or its upstream stopped
+// responding) is temporary even when it arrives as a 400: the Worker waits it out (provider-backoff.ts).
+export const ROUTE_OUTAGE_PATTERN = /model_route_unavailable|routes? (?:have|has) been retired|could not reach the model'?s provider|stopped making progress/i
+
 // DSH --json reports usage once per step, including the step's internal retries.
 // Both use disjoint input/cache counts; Swarm's rawInputTokens includes cache reads.
 export function dshUsage(stdout) {
@@ -26,6 +30,9 @@ export function dshUsage(stdout) {
       const error = event.reason.error
       if (Number.isInteger(error?.status) && error.status >= 400 && error.status <= 599) providerHttpStatus = error.status
       if (typeof error?.code === 'string' && /^[A-Z][A-Z0-9_]{0,95}$/.test(error.code)) providerErrorCode = error.code
+      let text = ''
+      try { text = JSON.stringify(error ?? null).slice(0, 8_000) } catch {}
+      if (ROUTE_OUTAGE_PATTERN.test(text)) providerErrorCode = 'ROUTE_UNAVAILABLE'
     }
     if (event?.type !== 'status' || !['step_start', 'step_end'].includes(event.phase)) continue
     if (!actorId || !count(event.turn) || !count(event.step)) { complete = false; continue }
@@ -70,5 +77,21 @@ export function dshUsage(stdout) {
     providerErrorCode,
     usageComplete,
     cacheAccountingComplete,
+    // Completed model steps: a stalled request's estimated size is the average step's input.
+    steps: steps.size,
   }
+}
+
+/** Requests whose response stream stalled after the provider took the prompt (DSH's transport diagnostics on
+ * stderr). The provider bills their input, but DSH reports no usage for them. */
+export function dshStalledRequests(stderr) {
+  let count = 0
+  for (const line of stderr.split('\n')) {
+    if (!line.includes('native-dsh-transport-diagnostic')) continue
+    try {
+      const event = JSON.parse(line)
+      if (event?.kind === 'native-dsh-transport-diagnostic' && event.code === 'LLM_STREAM_IDLE_TIMEOUT') count += 1
+    } catch {}
+  }
+  return count
 }

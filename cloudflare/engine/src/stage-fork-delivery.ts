@@ -12,6 +12,12 @@ import { RuntimeIdentityMismatch, RuntimeRouter, sameRuntimeRelease } from './ru
 import { loadAdmittedStageFork } from './stage-fork-command.js'
 import { assertPreparedExecutionPublication } from './prepared-execution.js'
 
+/** Each way a fork delivery ends or moves on, so a fork that never starts shows why in the Worker log. */
+const rejectionKind = (operation: { fork?: { rejection?: unknown } }) => (operation.fork?.rejection as { kind?: string } | undefined)?.kind ?? null
+function forkLog(marker: StageForkDeliveryMarker, outcome: string, detail: Record<string, unknown> = {}) {
+  console.log(canonicalJson({ schemaVersion: 1, kind: 'fork-delivery', auditId: marker.auditId, commandId: marker.commandId, outcome, ...detail }))
+}
+
 /** Same delivery alarm, separate immutable source identity. A completed source
  * needs neither a live Workflow nor invented execution authority. */
 async function prepareDestination(marker: StageForkDeliveryMarker, env: Env): Promise<boolean | AuditWorkflowPayload> {
@@ -19,11 +25,15 @@ async function prepareDestination(marker: StageForkDeliveryMarker, env: Env): Pr
   await store.ensureSchema()
   const journal = new RunCommandJournal(env.INDEX, marker.auditId)
   let operation = await journal.get(marker.commandId)
-  if (operation !== null && operation.commandDigest !== marker.commandDigest) return true
+  if (operation !== null && operation.commandDigest !== marker.commandDigest) { forkLog(marker, 'command-differs'); return true }
   // Registration precedes admission. Its alarm must not import the same large
   // source concurrently with preparation while no command has been selected.
-  if (operation === null) return journal.forkAdmissionImpossible(marker.commandId, marker.expectedRevision, marker.source,
-    `fork-${await sha256({ auditId: marker.auditId, commandDigest: marker.commandDigest })}`)
+  if (operation === null) {
+    const impossible = await journal.forkAdmissionImpossible(marker.commandId, marker.expectedRevision, marker.source,
+      `fork-${await sha256({ auditId: marker.auditId, commandDigest: marker.commandDigest })}`)
+    if (impossible) forkLog(marker, 'never-admitted')
+    return impossible
+  }
   if (operation.command.action !== 'fork' || operation.command.expectedRevision !== marker.expectedRevision
     || canonicalJson(operation.command.source) !== canonicalJson(marker.source)) throw new Error('fork delivery command differs')
   // Source settlement and audit identity were proved before command admission.
@@ -33,7 +43,7 @@ async function prepareDestination(marker: StageForkDeliveryMarker, env: Env): Pr
   if (source?.experiment_id !== marker.experimentId) throw new Error('fork delivery source differs')
   const prepared = await loadAdmittedStageFork(operation, store.executionSources())
   await store.assertForkDisposition(prepared)
-  if (operation.fork!.rejection !== undefined) return true
+  if (operation.fork!.rejection !== undefined) { forkLog(marker, 'rejected', { rejection: rejectionKind(operation) }); return true }
   if (operation.prepared!.activatedAt === undefined) {
     if (env.ENGINE_ROLE !== 'front-door') throw new Error('fork activation requires its front-door destination probe')
     const router = new RuntimeRouter(env), expected = operation.command.runtimeRelease
@@ -45,7 +55,9 @@ async function prepareDestination(marker: StageForkDeliveryMarker, env: Env): Pr
     } catch (error) {
       if (!(error instanceof RuntimeIdentityMismatch)) throw error
       operation = await journal.rejectStageFork(marker.commandId, operation.version, { kind: 'runtime-unavailable', observed })
-      if (operation.fork!.rejection !== undefined) return true
+      if (operation.fork!.rejection !== undefined) {
+        forkLog(marker, 'rejected', { rejection: rejectionKind(operation), reason: error.message }); return true
+      }
     }
     if (operation.prepared!.activatedAt === undefined) {
       try { operation = await store.activatePreparedExecution(marker.auditId, marker.commandId, expected) }
@@ -61,12 +73,14 @@ async function prepareDestination(marker: StageForkDeliveryMarker, env: Env): Pr
         operation = await journal.rejectStageFork(marker.commandId, operation.version,
           { kind: 'child-conflict', authority, commandDigest: row.command_digest })
       }
-      if (operation.fork!.rejection !== undefined) return true
+      if (operation.fork!.rejection !== undefined) { forkLog(marker, 'rejected', { rejection: rejectionKind(operation) }); return true }
+      forkLog(marker, 'activated', { childRunId: prepared.runId })
     }
   }
   await assertPreparedExecutionPublication(env.INDEX, operation, prepared)
   const selected = await store.getState(prepared.runId)
-  return await store.executionBootstrapped(selected) ? true : executionWorkflowPayload(selected, store)
+  if (await store.executionBootstrapped(selected)) { forkLog(marker, 'started', { childRunId: prepared.runId }); return true }
+  return executionWorkflowPayload(selected, store)
 }
 
 export async function deliverStageFork(marker: StageForkDeliveryMarker, env: Env): Promise<boolean> {
@@ -75,5 +89,7 @@ export async function deliverStageFork(marker: StageForkDeliveryMarker, env: Env
   const destination = await prepareDestination(marker, env)
   if (typeof destination === 'boolean') return destination
   await dispatchAuditWorkflow(env, destination)
-  return reconcileAuditStartup(env, destination)
+  const started = await reconcileAuditStartup(env, destination)
+  if (started) forkLog(marker, 'started', { childRunId: destination.runId })
+  return started
 }

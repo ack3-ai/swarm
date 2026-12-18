@@ -1,12 +1,14 @@
 {
   "name": "@ack3/cloudflare-experiment-engine",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
   "scripts": {
     "audit0": "tsc -p tsconfig.release.json && node dist-release/tools/audit0-control.js",
     "audit0:acceptance": "vitest run test/audit0.acceptance.test.ts test/configurable-stages.test.ts",
+    "benchmark:export": "tsc -p tsconfig.release.json && node dist-release/tools/benchmark-export.js",
+    "findings:export": "tsc -p tsconfig.release.json && node dist-release/tools/findings-export.js",
     "build": "WRANGLER_LOG_PATH=dist/wrangler.log wrangler deploy --dry-run --containers-rollout=none --outdir dist",
     "check": "pnpm typecheck && pnpm test && pnpm build",
     "deploy": "wrangler deploy --config wrangler.deploy.jsonc",

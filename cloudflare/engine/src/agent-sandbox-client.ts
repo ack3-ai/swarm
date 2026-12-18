@@ -13,6 +13,11 @@ export interface AgentSandboxSettings {
   keepAlive?: boolean
   /** Diagnostic labels for a newly started container. */
   labels?: Readonly<Record<string, string>>
+  /** The size of a newly started container; the default size when absent. */
+  instance?: Readonly<import('./contracts.js').ContainerSize>
+  /** Start a new container from this filesystem snapshot (the run's build snapshot) instead of the image.
+   * A snapshot that does not come up with its marker is dropped and the image is used. */
+  snapshot?: Readonly<{ id: string }>
 }
 
 export interface SandboxExecOptions {
@@ -122,6 +127,8 @@ export interface SandboxClient {
     Promise<SandboxProcess>
   getProcess(processId: string): Promise<SandboxProcess | null>
   setKeepAlive(keepAlive: boolean): Promise<void>
+  /** Snapshot the running container's root filesystem (Cloudflare snapshotContainer, public beta). */
+  snapshot(name: string): Promise<{ id: string, size: number }>
   destroy(): Promise<void>
   /** Close admission permanently; preserves existing work and does not attest shutdown. */
   revoke(commandDigest: string): Promise<SandboxRevocationReceipt>
@@ -164,6 +171,7 @@ export function getAgentSandbox(namespace: DurableObjectNamespace<AgentSandbox>,
       current = { ...current, keepAlive }
       await stub.configure(current)
     },
+    snapshot: name => stub.snapshot(current, name),
     destroy: () => stub.destroy(current.mutationOwner),
     revoke: commandDigest => stub.revoke(commandDigest),
     revocationStatus: commandDigest => stub.revocationStatus(commandDigest),

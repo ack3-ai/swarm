@@ -16,7 +16,7 @@ const LINE_COUNT_MAX_BYTES = 16 * 1024 * 1024
 const SOURCE_ENTRY_MAX = 200_000
 const MARKER_MAX_BYTES = 1024 * 1024
 const defaults = { contextPath: SUBMIT_CHECK_CONTEXT_PATH, resultsRoot: '/workspace/results', sourceRoot: '/workspace/source',
-  searchRecordPath: SEARCH_RECORD_PATH, agentUid: 10001 }
+  searchRecordPath: SEARCH_RECORD_PATH, agentUid: 10001, advisorCallsPath: '/run/ack3-advisor/calls.json' }
 const digest = value => createHash('sha256').update(value).digest('hex')
 const safeRelative = path => typeof path === 'string' && path !== '' && !path.startsWith('/') && !path.includes('\0')
   && path.split('/').every(part => part !== '' && part !== '.' && part !== '..')
@@ -118,8 +118,18 @@ async function readSearchRecord(path) {
   return Buffer.isBuffer(read) ? parseSearchRecord(read.toString('utf8')) ?? undefined : undefined
 }
 
+/** The advisor broker's count of this attempt's questions (advisor.mjs); undefined when it wrote none. */
+async function readAdvisorCalls(path) {
+  const read = await readContained(path, 1024)
+  if (!Buffer.isBuffer(read)) return undefined
+  try {
+    const calls = JSON.parse(read.toString('utf8'))?.calls
+    return Number.isSafeInteger(calls) && calls >= 0 ? calls : undefined
+  } catch { return undefined }
+}
+
 async function check(options) {
-  const { contextPath, resultsRoot, sourceRoot, searchRecordPath, agentUid } = { ...defaults, ...options }
+  const { contextPath, resultsRoot, sourceRoot, searchRecordPath, agentUid, advisorCallsPath } = { ...defaults, ...options }
   let contextText
   try { contextText = await readFile(contextPath, 'utf8') } catch (error) {
     if (error?.code === 'ENOENT') throw new Error(`this task has no submission check (${contextPath} is missing)`)
@@ -130,7 +140,10 @@ async function check(options) {
   // The runner's final check leaves search citations to the Worker, which checks them on the receipt.
   const search = options.searchCitations === false || context.searchRequirement === undefined
     ? undefined : await readSearchRecord(searchRecordPath)
-  const issues = await checkSubmissionFiles(context, files, sourceTree(sourceRoot), search)
+  // The runner passes its own count; the agent's `ack3-submit` reads the broker's file.
+  const advisorCalls = context.task.advisor === undefined ? undefined
+    : options.advisorCalls ?? await readAdvisorCalls(advisorCallsPath)
+  const issues = await checkSubmissionFiles(context, files, sourceTree(sourceRoot), search, advisorCalls)
   return { context, contextText, files, issues, searchChecked: search !== undefined, markerPath: `${resultsRoot}/${SUBMIT_CHECK_DONE_PATH}`,
     agentUid }
 }

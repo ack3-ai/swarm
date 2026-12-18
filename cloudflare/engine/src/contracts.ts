@@ -17,6 +17,30 @@ export type ProviderClass = 'deterministic' | 'core' | 'additive'
 export type ModelBackend = 'codex' | 'claude' | 'dsh-chat-completions'
 export type ProviderIdentity = string
 export type ReasoningEffort = 'none' | 'low' | 'medium' | 'high' | 'max'
+
+/** An advisor: another model a pool's agents may ask with `ack3-advise`. Claude (the default) runs on a Claude
+ * subscription, dsh-chat-completions on an API key, codex on a Codex login. A used-up account is skipped, never waited for. */
+export interface AdvisorPolicy {
+  /** Absent means claude. */
+  backend?: 'claude' | 'dsh-chat-completions' | 'codex'
+  /** dsh-chat-completions only: the provider label, as on a pool. */
+  provider?: string
+  /** dsh-chat-completions only: the endpoint and its key binding. */
+  connection?: { baseUrl: string; apiKeyEnv: string; headersEnv?: Readonly<Record<string, string>>; maxTokens?: number }
+  model: string
+  /** claude: a subscription binding, never CLAUDE_CODE_OAUTH_TOKEN (the runner gives that name to a Claude CLI);
+   * codex: a Codex login binding named *_AUTH_JSON; absent for dsh-chat-completions (connection.apiKeyEnv). */
+  credentialSource?: string
+  /** claude only: more bindings, used in order when the previous one is used up. */
+  fallbackCredentialSources?: readonly string[]
+  /** Answers per task attempt. */
+  maxUses: number
+  reasoningEffort: Exclude<ReasoningEffort, 'none'>
+  /** Sealed only when set: discovery research tasks get the advisor from this wave on; earlier waves have none. */
+  fromWave?: number
+  /** Sealed only when set: only discovery research lanes 1 to this number get the advisor. */
+  lanes?: number
+}
 export type ThinkingMode = 'enabled' | 'disabled'
 export type SubagentPolicy = { mode: 'disabled' } | { mode: 'native'; maxConcurrent: number }
 export type SubagentStage = AuditStageKind
@@ -39,6 +63,11 @@ export interface TargetSnapshot {
     buildRequired?: false
     /** Sealed only when set: agent commands, background jobs included, are stopped after this many minutes. */
     commandTimeoutMinutes?: number
+    /** Sealed only when set: the size of every workspace container (default 1 vCPU, 8 GiB, 6 GB). */
+    container?: ContainerSize
+    /** Sealed only when set: after preflight these commands build the tests once as the agent user, and the
+     * preflight container's filesystem is snapshotted; the run's later containers start from that snapshot. */
+    buildSnapshot?: BuildSnapshotPlan
     /** Optional for releases sealed before per-workspace preparation existed. */
     workspacePreparation?: {
       schemaVersion: 1
@@ -48,6 +77,17 @@ export interface TargetSnapshot {
     }
   }
 }
+
+export interface BuildSnapshotPlan {
+  commands: readonly string[]
+  timeoutMinutes: number
+}
+
+/** Written into the preflight container just before its build snapshot; a restored container has it. */
+export const BUILD_SNAPSHOT_MARKER_PATH = '/workspace/private/build-snapshot.json'
+
+/** Limits of environment.buildSnapshot. The build shares preflight's one-hour envelope. */
+export const BUILD_SNAPSHOT_LIMITS = { commands: 4, commandLength: 4096, minMinutes: 5, maxMinutes: 60, defaultMinutes: 45 } as const
 
 export interface OutputContract {
   schema: string
@@ -65,6 +105,10 @@ export interface ResearchAssignment {
   laneScratchPath: string
   /** Sealed only with keepPocs: the runner keeps this task's new text files from the lane scratch path. */
   scratchCapture?: ScratchCaptureLimits
+  /** Sealed only in releases with lenses, on lens-taking lanes: the ID of the lens dealt to this task. */
+  lens?: string
+  /** Steering tasks only: the other discovery pools and their lane counts, which the judge assigns. */
+  steers?: readonly { pool: string; lanes: number }[]
 }
 
 export interface ScratchCaptureLimits {
@@ -90,6 +134,8 @@ export interface TaskDefinition {
   credentialSource?: string
   /** Sealed only on Claude pools that set them: accounts used, in order, once credentialSource is used up. */
   fallbackCredentialSources?: readonly string[]
+  /** Sealed only on pools that set one: the advisor this task's agent may ask. */
+  advisor?: AdvisorPolicy
   model: string
   /** Native Codex program selected by the originating pool. */
   cyberAccessProgram?: string
@@ -109,6 +155,8 @@ export interface TaskDefinition {
   optional?: boolean
   /** Sealed only with submitCheck, on every model task: the agent checks its handoff with `ack3-submit`. */
   submitCheck?: true
+  /** Sealed only with computedSeverity, on the verifier (answers fact questions) and the reporter (uses the result). */
+  computedSeverity?: true
   retryPolicy: RetryPolicy
 }
 
@@ -214,11 +262,40 @@ export interface PromptCatalog {
   submitCheck?: string
   /** What materialHighCriticalDelta means; absent in releases sealed before it existed, which render as before. */
   researchDelta?: string
+  /** What to write after a search changed a decision; absent in releases sealed before it existed, which render as before. */
+  searchFollowUp?: string
+  /** The reporter's Severity line per report item; absent in releases sealed before it existed, which render as before. */
+  reportSeverity?: string
+  /** Sealed only with coverageMode "gap-hunter": the coverage task's gap-hunting instruction. */
+  coverageGapHunter?: string
+  /** Sealed only with researchTimeBudgetMinutes: the research prompt's time-budget line ({{MINUTES}}). */
+  timeBudget?: string
+  /** Sealed only when a pool has an advisor: the line telling the agent about `ack3-advise` ({{USES}}), and the
+   * advisor's own instructions. */
+  advisor?: string
+  advisorSystem?: string
+  /** Sealed with verificationTopReferences in new releases: the verifier's ranking ({{TOP}}). */
+  verificationDepth?: string
+  /** Sealed only with computedSeverity: the verifier's fact questions, and the reporter's rule to use the result. */
+  severityFacts?: string
+  computedSeverityReport?: string
+  handoffPrefilled?: string
+  /** Sealed only with lenses: the line shown above a research task's lens. */
+  lensIntro?: string
   /** Sealed only with a recon stage (see recon.ts), so releases without one keep their exact catalog. */
   reconInstructions?: string
   reconSearch?: string
   reconPrivacy?: string
   reconNotes?: string
+  /** Sealed only with reconLeads: the recon step that writes recon/leads.md. */
+  reconLeads?: string
+  /** Sealed only with reconLeads: the research line naming the recon leads file and the lane's lead ({{FILE}}, {{LEAD}}). */
+  leadsNote?: string
+  /** Sealed only with a steering pool (see steering.ts): the judge's steps ({{THRESHOLD}}), the lane's assignment block
+   * ({{BRIEF}}, {{COVERED}}; also {{RUN}}, {{KIND}}, {{FILE}}) and the synthesis line naming the newest judge file ({{FILE}}). */
+  steeringInstructions?: string
+  steeringAssignment?: string
+  steeringSynthesis?: string
 }
 
 export interface AgentRoleDefinition {
@@ -251,6 +328,8 @@ export interface ModelPool {
   credentialSource?: string
   /** Claude only: more subscription bindings, used in order when the previous account is used up. */
   fallbackCredentialSources?: readonly string[]
+  /** Optional: a stronger Claude model this pool's agents may ask (`ack3-advise`). */
+  advisor?: AdvisorPolicy
   agents: number
   required: boolean
 }
@@ -305,12 +384,88 @@ export interface ExperimentDefinition {
   }
   /** Omitted only on releases sealed before stage-scoped search. */
   forceSearchStages?: readonly StageKind[]
+  /** Sealed only when set: discovery research must search only in its first N waves; later waves may search. */
+  forceSearchWaves?: number
+  /** Sealed only when set: the most web searches and page fetches one task should use, stated in its prompt. */
+  searchLimits?: SearchLimits
   nativeSearch?: NativeSearchPolicy
   roles: readonly AgentRoleDefinition[]
   pools: readonly ModelPool[]
   discoverySafetyCeiling: number
   stopOnSaturation?: boolean
+  /** Sealed only as 'any-severity': a research wave counts as new material when it finds a new root cause of any severity. */
+  saturationCounts?: 'any-severity'
+  /** Sealed only as "hold": at a wave, time or budget limit discovery waits for the operator's close (or a fork)
+   * instead of closing itself. */
+  discoveryLimitAction?: 'hold'
+  /** Sealed only when set: each research attempt's soft time budget, shown by `ack3-time-left`. */
+  researchTimeBudgetMinutes?: number
+  /** Sealed only when set: each negative-review task's time budget, shown by ack3-time-left and its prompt. */
+  negativeReviewTimeBudgetMinutes?: number
+  /** Sealed only when set: the verifier's soft time budget, shown by ack3-time-left and its prompt. */
+  verificationTimeBudgetMinutes?: number
+  /** Sealed only when set: the verifier ranks its references and gives this many a real test before anything else. */
+  verificationTopReferences?: number
+  /** Sealed only when a pool sets waitFor: after its wave `afterWave`, the pool waits until `waitForPool` has
+   * finished `waves` discovery waves (or cannot run more), then continues with everything accepted so far. */
+  poolWaits?: readonly PoolWait[]
+  /** Sealed only as true: no pool starts its wave 1 until every pool has finished wave 0 or cannot run it. */
+  waveZeroBarrier?: true
   stages: readonly StageDefinition[]
+  /** Sealed only when a pool names its own prompt file, so other releases keep their digest. Keyed by pool ID. */
+  poolPrompts?: Readonly<Record<string, PoolPromptOverrides>>
+  /** Sealed only when the prompt file lists lenses, in priority order. Research tasks name theirs in `research.lens`. */
+  lenses?: readonly ResearchLens[]
+  /** Sealed only when a pool sets steering: that pool judges each discovery wave and assigns the other lanes' next waves. */
+  steering?: SteeringPolicy
+  /** Sealed only as true: recon also writes recon/leads.md, the first leads for discovery lanes. */
+  reconLeads?: true
+}
+
+/** One discovery pool judges the others (steering.ts). Its run K starts once another pool has finished wave K (it waits
+ * up to collectMinutes for pools still running wave K), keeps a root-cause ledger and writes each other lane's
+ * assignment; a pool's next wave waits up to waitMinutes for the run of the wave it finished. */
+export interface SteeringPolicy {
+  poolId: string
+  /** Percent of a run's new observations whose root cause an earlier run already found. Discovery is flat at or above it. */
+  repeatThreshold: number
+  /** Discovery stops after this many judge runs in a row at or above repeatThreshold (never with stopOnSaturation false). */
+  flatRunsToStop: number
+  /** How long a judge run waits, after the first pool finished its wave, for pools still running that wave. */
+  collectMinutes: number
+  /** How long a pool waits, after finishing a wave, for the judge's run of that wave. */
+  waitMinutes: number
+}
+
+/** One lane's assignment for its next wave, written by the judge. */
+export interface SteeringAssignment {
+  pool: string
+  lane: number
+  kind: 'gap' | 'variant' | 'deepen' | 'method' | 'continue'
+  brief: string
+}
+
+/** The judge's structured hand-off: its repeat count, the assignments and the covered list every lane reads. */
+export interface SteeringVerdict {
+  newObservations: number
+  repeats: number
+  assignments: readonly SteeringAssignment[]
+  covered: readonly string[]
+}
+
+/** One way to read the target, dealt to discovery research lanes. */
+export interface ResearchLens {
+  id: string
+  text: string
+}
+
+/** One pool's prompt texts (`modelPools[].promptFile`). Each replaces the sealed text of the same
+ * name for that pool's tasks; texts it does not set come from the main prompt file. */
+export interface PoolPromptOverrides {
+  stagePrompts?: StagePrompts
+  prompts?: Partial<PromptCatalog>
+  /** New wording for some of the release's lenses, by lens ID. */
+  lenses?: Readonly<Record<string, string>>
 }
 
 export interface ReleasePackageBody {
@@ -382,6 +537,8 @@ export interface AgentRequest {
   optionalOutputFiles?: readonly string[]
   /** From the sealed runtime: the runner stops agent commands older than this. */
   commandTimeoutMs?: number
+  /** With task.advisor: the advisor's instructions (prompts.advisorSystem). */
+  advisorInstructions?: string
   freshContext: boolean
   continuationMode: 'new' | 'resume'
   sessionId: string | null
@@ -476,6 +633,22 @@ export interface VerificationOutcome {
   // Older sealed artifacts predate explicit method custody.
   evidenceMethod?: 'fresh-execution' | 'prior-execution-reviewed' | 'source-inspection' | 'not-attempted'
   evidence: string
+  /** Present only with computedSeverity: the verifier's answers that decide severity (computed-severity.ts). */
+  severityFacts?: SeverityFacts
+}
+
+export interface PoolWait { poolId: string; afterWave: number; waitForPool: string; waves: number }
+
+export interface SeverityFacts {
+  inBaseVersion: 'yes' | 'no' | 'not-a-diff-audit'
+  reachableInDeployment: 'yes' | 'no'
+  whoCanTrigger: 'anyone' | 'normal-user' | 'privileged-role' | 'only-the-victim'
+  documentedAsIntended: 'yes' | 'no'
+  impact: 'stolen-funds' | 'locked-funds' | 'takeover' | 'unusable' | 'disruption' | 'leftover-funds' | 'wrong-record' | 'none'
+  loss: 'large' | 'moderate' | 'small' | 'negligible' | 'none'
+  conditions: 'none' | 'realistic' | 'rare'
+  adminRecoverable: 'yes' | 'no'
+  evidence: string
 }
 
 export interface ReviewUnionEntry {
@@ -523,6 +696,8 @@ export interface ProtocolMetadata {
     materialHighCriticalDelta: boolean
     observations: readonly ObservationRecord[]
     leadChecks?: readonly ResearchLeadCheck[]
+    /** The judge's hand-off (steering tasks only). */
+    steering?: SteeringVerdict
   }
   synthesisDispositions?: readonly DispositionRecord[]
   challengeObservations?: readonly ChallengeObservation[]
@@ -557,7 +732,8 @@ export interface AgentResult {
   outputTokens: number
   costUsd: number
   modelCalls?: 0 | 1
-  unavailableReason?: 'budget' | 'provider-credit' | 'platform-interruption' | 'discovery-boundary'
+  /** repair-exhausted: an optional lane used all its attempts; it gives up this wave and its pool goes on. */
+  unavailableReason?: 'budget' | 'provider-credit' | 'platform-interruption' | 'discovery-boundary' | 'repair-exhausted'
   sessionId?: string
   /** Trusted native-runner tool events, bound to the exact execution receipt. */
   nativeSearchEvidence?: import('./agent-execution-receipt.js').NativeSearchEvidence
@@ -604,6 +780,18 @@ export interface ArtifactExecution extends ExecutionConfiguration {
   /** Content-addressed read set in the artifact store, never copied into every checkpoint. */
   inputCount: number
   inputDigest: string
+}
+
+export interface SearchLimits {
+  searches: number
+  fetches?: number
+}
+
+/** A workspace container's size, passed on every container start. */
+export interface ContainerSize {
+  vcpu: number
+  memoryMiB: number
+  diskMB: number
 }
 
 export interface RunCursor {
@@ -666,7 +854,7 @@ export interface StageEndReceipt {
   stageIndex: number
   from: RunPhase
   to: RunPhase
-  reason: 'preflight-passed' | 'stage-complete' | 'two-distinct-complete-saturation-cohorts' | 'phase-deadline' | 'insufficient-time-for-full-wave' | 'measured-budget-inability' | 'safety-ceiling-reached' | 'completion-contract-passed'
+  reason: 'preflight-passed' | 'stage-complete' | 'two-distinct-complete-saturation-cohorts' | 'phase-deadline' | 'insufficient-time-for-full-wave' | 'measured-budget-inability' | 'safety-ceiling-reached' | 'completion-contract-passed' | 'operator-closed' | 'steering-flat'
   evidence: unknown
   evidenceDigest: string
   endedAt: string

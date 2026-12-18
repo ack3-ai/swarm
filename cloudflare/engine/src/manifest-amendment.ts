@@ -2,6 +2,7 @@ import type { DiscoverySchedulerState, ExperimentDefinition, RunState } from './
 import { canonicalJson, deepClone } from './canonical.js'
 import { RunCommandRejected } from './run-commands.js'
 import { configuredResearchTaskPoolId } from './research-scheduler.js'
+import { poolPromptDefinition, poolPromptOverrides } from './pool-prompts.js'
 import { renderTaskPrompt } from './prompts.js'
 
 /** Only deterministic compatibility refusals settle a command as rejected.
@@ -20,7 +21,8 @@ export function discoveryPoolIds(definition: ExperimentDefinition): readonly str
 /** Compare the compiled work, including lane rotation and the instructions actually rendered. */
 export function discoveryPoolContract(definition: ExperimentDefinition, poolId: string): string {
   const stage = definition.stages.find(stage => stage.kind === 'discovery')
-  return canonicalJson({ nativeSearch: definition.nativeSearch, researcherProtocol: definition.prompts.researcherProtocol, waves: stage?.waves.map(wave => ({ id: wave.id,
+  return canonicalJson({ nativeSearch: definition.nativeSearch,
+    researcherProtocol: poolPromptDefinition(definition, poolId).prompts.researcherProtocol, waves: stage?.waves.map(wave => ({ id: wave.id,
     tasks: wave.tasks.filter(task => configuredResearchTaskPoolId(task) === poolId).map(task => ({ task,
       // Dynamic peer evidence is frozen at admission; compare the static assignment
       // above and render instructions without inventing historical artifacts.
@@ -101,7 +103,13 @@ export function assertAmendmentFrontier(previous: ExperimentDefinition, next: Ex
       if (waveDifference !== null) reject(part, `first difference: ${waveDifference}`)
       const rendered = wave.tasks.find(task => render(previous, task, before.kind)
         !== render(next, replacement.tasks.find(value => value.id === task.id)!, after.kind))
-      if (rendered !== undefined) reject(part, `task ${rendered.id} renders different instructions`)
+      if (rendered !== undefined) {
+        // Name the pool when its own prompt texts changed (modelPools[].promptFile).
+        const pool = rendered.modelPool
+        const poolChanged = pool !== undefined
+          && canonicalJson(poolPromptOverrides(previous, pool) ?? null) !== canonicalJson(poolPromptOverrides(next, pool) ?? null)
+        reject(part, `${poolChanged ? `prompts of pool ${pool} changed; ` : ''}task ${rendered.id} renders different instructions`)
+      }
     }
   }
 }
@@ -120,6 +128,8 @@ export function amendDiscoveryProgress(previous: ExperimentDefinition, next: Exp
     }
   }
   // Policy changes can unpark work, but never erase its local frontier or receipts.
-  result.pools = result.pools.map(pool => ({ ...pool, parked: next.stopOnSaturation !== false && pool.quietCohorts >= 2 }))
+  // With a judge no pool parks: the judge's repeat rate is the stop signal (steering.ts).
+  result.pools = result.pools.map(pool => ({ ...pool,
+    parked: next.stopOnSaturation !== false && pool.quietCohorts >= 2 && next.steering === undefined }))
   return result
 }

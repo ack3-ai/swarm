@@ -447,6 +447,39 @@ describe('runtime slot admission and rotation', () => {
     await store.reserveRunRoute('after-cancellation', 'experiment', old)
   })
 
+  it('locks a named idle slot out of turn, and refuses a busy or unknown one', async () => {
+    const { d1 } = index()
+    const store = new CloudflareRunStore({} as R2Bucket, {} as R2Bucket, d1)
+    await store.ensureSchema()
+    const oldest = release('11111111-1111-4111-8111-111111111111')
+    const newest = { ...release('22222222-2222-4222-8222-222222222222'), id: 'runtime-newest',
+      workerService: 'runtime-newest', workflowName: 'runtime-newest' }
+    for (const [slot, at] of [[oldest, '2026-10-01T00:00:00Z'], [newest, '2026-11-01T00:00:00Z']] as const) {
+      await d1.prepare(`INSERT INTO runtime_slots (slot_id, runtime_release_json, generation, deployed_at)
+        VALUES (?1, ?2, 1, ?3)`).bind(slot.id, canonicalJson(slot), at).run()
+    }
+    await d1.prepare(`INSERT INTO runtime_slot_control (singleton, enabled, latest_slot_id, updated_at)
+      VALUES (1, 1, ?1, ?2)`).bind(newest.id, '2026-11-01T00:00:00Z').run()
+    await expect(store.lockOldestIdleRuntimeSlot('55555555-5555-4555-8555-555555555555', 'runtime-missing'))
+      .rejects.toThrow('runtime slot runtime-missing is unknown, disabled')
+    await store.reserveRunRoute('busy-run', 'experiment', newest)
+    // The refusal names the run holding the slot and how to free it.
+    await expect(store.lockOldestIdleRuntimeSlot('55555555-5555-4555-8555-555555555555', newest.id))
+      .rejects.toThrow(`runtime slot ${newest.id} is held by open run leases: busy-run (no state). `
+        + 'Wait for running runs to finish; cancel failed or paused runs to release their lease.')
+    const { d1: freshDb } = index()
+    const fresh = new CloudflareRunStore({} as R2Bucket, {} as R2Bucket, freshDb)
+    await fresh.ensureSchema()
+    for (const [slot, at] of [[oldest, '2026-10-01T00:00:00Z'], [newest, '2026-11-01T00:00:00Z']] as const) {
+      await freshDb.prepare(`INSERT INTO runtime_slots (slot_id, runtime_release_json, generation, deployed_at)
+        VALUES (?1, ?2, 1, ?3)`).bind(slot.id, canonicalJson(slot), at).run()
+    }
+    await freshDb.prepare(`INSERT INTO runtime_slot_control (singleton, enabled, latest_slot_id, updated_at)
+      VALUES (1, 1, ?1, ?2)`).bind(newest.id, '2026-11-01T00:00:00Z').run()
+    expect(await fresh.lockOldestIdleRuntimeSlot('66666666-6666-4666-8666-666666666666', newest.id))
+      .toMatchObject({ slotId: newest.id })
+  })
+
   it('keeps a live run leased and rejects stale versions after a slot rotates', async () => {
     const { d1: db } = index()
     const store = new CloudflareRunStore({} as R2Bucket, {} as R2Bucket, db)

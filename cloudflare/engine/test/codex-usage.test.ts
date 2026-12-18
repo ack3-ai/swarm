@@ -61,7 +61,10 @@ describe('Codex provider failure evidence (P2-06)', () => {
       ['exceeded retry limit, last status: 529 <unknown status code>', 'SERVER', 529],
       ['exceeded retry limit, last status: 429 Too Many Requests', 'RATE_LIMIT', 429],
       ['unexpected status 502 Bad Gateway: upstream', 'SERVER', 502],
-      ['unexpected status 401 Unauthorized: token expired', 'HTTP_401', 401],
+      ['unexpected status 401 Unauthorized: token expired', 'AUTH', 401],
+      ['unexpected status 404 Not Found', 'HTTP_404', 404],
+      ['workspace routing discovery unauthorized (401)', 'AUTH', 401],
+      ['Your refresh token was already used. Please log out and sign in again.', 'AUTH', 401],
       ['stream disconnected before completion: error decoding response body', 'STREAM_CLOSED', null],
       ['stream closed before response.completed', 'STREAM_CLOSED', null],
       ['Error while reading the server response: connection reset', 'TRANSPORT', null],
@@ -82,6 +85,9 @@ describe('Codex provider failure evidence (P2-06)', () => {
     expect(codexProviderFailure(`${JSON.stringify({ type: 'error', message: 'stream disconnected before completion' })}\n`)).toBeNull()
     expect(codexProviderFailure(`${JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } })}\n`)).toBeNull()
     expect(codexProviderFailure('not json\n')).toBeNull()
+    // A login failure can stop Codex before its first turn, with only an \`error\` event.
+    expect(codexProviderFailure(`${JSON.stringify({ type: 'error', message: 'workspace routing discovery unauthorized (401)' })}\n`))
+      .toEqual({ providerErrorCode: 'AUTH', providerHttpStatus: 401 })
     // A later successful turn clears an earlier failure.
     expect(codexProviderFailure(`${failed('request timed out')}${JSON.stringify({ type: 'turn.completed' })}\n`)).toBeNull()
   })

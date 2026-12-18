@@ -45,7 +45,7 @@ export async function durableLaneDiagnostic(
   const release = await store.getRelease(state.releaseDigest)
   const completions = await listLiveCompletions(env.ARTIFACTS, runId)
   const latest = await latestRecordedLaneCompletion(state, release.body.definition, workspaceKey, completions.entries,
-    digest => store.getRelease(digest), digest => new R2AgentDispatchStore(env.ARTIFACTS).get(runId, digest), store.executionSources())
+    digest => store.getRelease(digest), digest => new R2AgentDispatchStore(env.ARTIFACTS).get(runId, digest), store.executionSources({ shared: true }))
   if (latest === null) return null
   const receipt = await new R2AgentExecutionReceiptStore(env.ARTIFACTS).get(runId, latest.requestDigest)
   return receipt === null ? null : parseAgentDiagnostic(JSON.stringify(receipt))

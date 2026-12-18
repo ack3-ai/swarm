@@ -1,5 +1,6 @@
 import { deepClone } from './canonical.js'
 import { auditScopeHeader, auditScopePath } from './prompts.js'
+import { poolPromptDefinition } from './pool-prompts.js'
 import { verifiedCancellationWinner, assertCurrentTaskOwner } from './command-custody.js'
 import { executionRequestBody } from './native-request.js'
 import { reserveNativeLaunch, assertNativeTaskAdmission, assertSupervisorTaskAdmission } from './native-launch-authority.js'
@@ -7,12 +8,15 @@ import { assertCurrentWorkspaceRequest, nativeWorkspaceKey, nativeSandboxName, w
 import { artifactReferences, assertDispatchedExecution } from './artifact-execution.js'
 import { modelHeaderCredentialNames } from '../container/reasoning-config.mjs'
 import { credentialsFromJson } from '../container/credential-json.mjs'
-import { getAgentSandbox, type SandboxClient } from './agent-sandbox-client.js'
+import { getAgentSandbox, type SandboxClient, type SandboxProcess } from './agent-sandbox-client.js'
+import { BUILD_SNAPSHOT_MARKER_PATH } from './contracts.js'
+import { CODEX_LOGIN_REFRESH_DAYS, codexLoginAgeDays, codexLoginFacts, codexLoginMismatch, sameCodexIdentity } from './codex-login.js'
+import { CodexLoginKeeper } from './codex-login-renewal.js'
 import { parseLogObservation, sandboxLogReadMaxBytes } from './sandbox-log-observation.js'
 import type { AgentProvider, AgentRequest, AgentResult } from './contracts.js'
 import type { Env } from './env.js'
 import { canonicalJson, sha256 } from './canonical.js'
-import { assertExecutionAuthority, ExecutionAuthorityStore } from './execution-authority.js'
+import { assertExecutionAuthority, ExecutionAuthorityStore, unsettledTaskLaunch } from './execution-authority.js'
 import { assertControlId, RunCommandConflict } from './run-commands.js'
 import {
   createCoverageUnion,
@@ -30,12 +34,13 @@ import { SUBMIT_CHECK_CONTEXT_PATH, submitCheckContext } from './submission-chec
 import { mandatorySearchRequirement } from './native-research.js'
 import { agentResultReadFailure } from './agent-diagnostics.js'
 import { clearUntrustedTaskOutputs } from './task-output-boundary.js'
-import { resolveCredentialBinding } from './release-provider-credentials.js'
+import { advisorCredentialNames, resolveCredentialBinding } from './release-provider-credentials.js'
 import { ensureCoverageChallengeOutput } from './coverage-output.js'
 import {
   AgentExecutionReceiptIntegrityError,
   agentExecutionReceiptWrapper,
   classifyAgentExecutionReceipt,
+  explainAgentExecutionReceipt,
   parseExactAgentExecutionReceipt,
   R2AgentExecutionReceiptStore,
 } from './agent-execution-receipt.js'
@@ -44,7 +49,7 @@ import { agentProcessWaitSliceMs, workflowAttemptTimeoutMs } from './workflow-st
 import { boundedWorkspaceDisposal, type WorkspaceDisposalReceipt } from './workspace-disposal.js'
 import { boundedLaunchPrerequisite, boundedReadOnlyObservation, boundedTerminalLogDrain } from './bounded-observation.js'
 import { R2AgentObservationHealthStore, type AgentObservationIdentity } from './agent-observation-health.js'
-import { annotateContainerResourceFailure, containerCapacity, lookupObservationResourceLoss, workspaceLimitNotes } from './container-resource-diagnostics.js'
+import { annotateContainerResourceFailure, containerCapacity, lookupObservationResourceLoss, resourcesNote, workspaceLimitNotes } from './container-resource-diagnostics.js'
 import { providerIdentity, taskBackend } from './provider-identity.js'
 import { claudeAccountBindings, subscriptionCredentialSource, codexWorkspaceId } from './subscription-credentials.js'
 import { resolveTargetEnvironment } from './target-environment.js'
@@ -76,8 +81,11 @@ const targetWorkspaceEnvironment = {
 // Includes bounded source verification and workspace preparation before a
 // credential-bearing model process can be registered.
 export const executionLaunchGraceMs = 15 * 60_000
+const lostProcessMessage = 'the admitted execution lost its Sandbox process and durable receipt; a replacement attempt is required'
 /** Root script that stops every agent-user process left in a sandbox; older images lack it. */
 export const agentProcessSweepPath = '/usr/local/bin/ack3-stop-agent-processes'
+/** Where ack3-time-left (container/time-left.mjs) reads a research attempt's time budget. */
+export const TIME_BUDGET_PATH = '/control/time-budget.json'
 export const agentLogObservationIntervalMs = 15_000
 export const agentLogReadMaxBytes = sandboxLogReadMaxBytes
 export const agentLogFinalDrainSlices = 8
@@ -97,6 +105,11 @@ export const agentObservationIncidentMaxMs = 60 * 60_000
 export const workspacePreparationRetryWaitsMs: readonly number[] = [30_000, 60_000]
 /** A new try starts only this soon after the first began, so one launch's setup stays bounded. */
 export const workspacePreparationRetryWindowMs = 10 * 60_000
+/** Source preparation writes this index when the source holds documents (container/doc-text.py). */
+const documentTextIndexPath = '/workspace/doc-text/INDEX.md'
+/** Workspace-note line for document text copies; container/prepare-workspace.mjs has the same text. */
+export const documentTextNote = 'Text copies of the PDF, Word, Excel, PowerPoint and OpenDocument files in the source are in '
+  + '/workspace/doc-text/ (same path plus .md; see INDEX.md). To read a document you get later, run `ack3-read <file>`.'
 
 function observationIdentityFor(request: AgentRequest): AgentObservationIdentity {
   return { runId: request.runId, stageId: request.stage.id, waveId: request.wave.id,
@@ -171,7 +184,9 @@ export function agentProcessEnvironment(request: AgentRequest, env: Env,
     }
     return value
   }
-  const scopedTargetEnvironment = targetEnvironment
+  // The advisor's tokens go to the root runner, which keeps them from the agent (container/advisor.mjs).
+  const scopedTargetEnvironment = { ...targetEnvironment,
+    ...Object.fromEntries(advisorCredentialNames(request.task).map(name => [name, resolvedKey(name)])) }
   const nativeDshHttp2 = usesNativeDshHttp2(request.task)
   const diagnosticEndpoint = nativeDshHttp2 ? nativeDshDiagnosticEndpoint(request.task) : null
   if (taskBackend(request.task) === 'claude') {
@@ -206,6 +221,18 @@ export function agentProcessEnvironment(request: AgentRequest, env: Env,
         [request.nativeSearchConnection.apiKeyEnv]: resolvedKey(request.nativeSearchConnection.apiKeyEnv),
       }),
     }
+}
+
+/** A rejected receipt's usage: one model call, and its token and cost counts only where they are plain numbers. */
+export function rejectedReceiptUsage(content: string): { modelCalls: number, inputTokens: number, outputTokens: number, costUsd: number } {
+  let value: Record<string, unknown> = {}
+  try {
+    const parsed: unknown = JSON.parse(content)
+    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) value = parsed as Record<string, unknown>
+  } catch {}
+  const count = (key: string) => typeof value[key] === 'number' && Number.isFinite(value[key]) && (value[key] as number) >= 0
+    ? value[key] as number : 0
+  return { modelCalls: 1, inputTokens: count('inputTokens'), outputTokens: count('outputTokens'), costUsd: count('costUsd') }
 }
 
 export class SandboxAgentProvider implements AgentProvider {
@@ -313,7 +340,8 @@ export class SandboxAgentProvider implements AgentProvider {
       let actorId = ''
       try { actorId = this.env.AGENT_SANDBOX.idFromName(sandboxId).toString() } catch { /* Missing diagnostic identity stays unknown. */ }
       const resources = await lookupObservationResourceLoss({ env: this.env, actorId,
-        firstFailedAt: health.firstFailedAt ?? health.incidentSince, memoryLimitMiB: containerCapacity.memoryMiB })
+        firstFailedAt: health.firstFailedAt ?? health.incidentSince,
+        memoryLimitMiB: (await this.containerSize(request))?.memoryMiB ?? containerCapacity.memoryMiB })
       lifecycleLog('observation-resource-assessment', {
         runId: request.runId, taskId: request.task.id, attempt: request.attempt, requestDigest, sandboxId,
         workerVersionId: this.env.VERSION_METADATA?.id ?? null, resources,
@@ -337,6 +365,8 @@ export class SandboxAgentProvider implements AgentProvider {
     }
     assertCurrentTaskOwner(request)
     const mutationOwner = deepClone(request.execution?.mutationOwner)
+    const instance = await this.containerSize(request)
+    const snapshot = await this.buildSnapshotFor(request)
     const sandbox = getAgentSandbox(this.env.AGENT_SANDBOX, sandboxId, {
       ...(mutationOwner === undefined ? {} : { mutationOwner }),
       // Model calls and continuation scratch can outlive Workflow scheduling
@@ -344,7 +374,9 @@ export class SandboxAgentProvider implements AgentProvider {
       // disposal below remains the explicit terminal lifecycle boundary.
       ...(!retainedClaim || health?.incidentSince === null
         ? { keepAlive: true, inactivityTimeoutMs: 30 * 60_000,
-          labels: { experiment: request.experimentId, run: request.runId, lane: await nativeWorkspaceKey(request.task) } }
+          labels: { experiment: request.experimentId, run: request.runId, lane: await nativeWorkspaceKey(request.task) },
+          ...(instance === undefined ? {} : { instance }),
+          ...(snapshot === undefined ? {} : { snapshot }) }
         : {}) })
     if (mutationOwner?.ordinal === 0) {
       try {
@@ -512,7 +544,7 @@ export class SandboxAgentProvider implements AgentProvider {
       const file = await observe(() => sandbox.readFile(resultPath), 'receipt-read')
       const sandboxReceiptMatch = classifyAgentExecutionReceipt(file.content, requestDigest)
       if (sandboxReceiptMatch.status === 'invalid') {
-        throw new PermanentRunFailure('sandbox execution receipt failed integrity validation', 'integrity-failed')
+        return this.rejectReceipt(sandbox, request, file.content, requestDigest, resultPath, 'recovered')
       }
       if (sandboxReceiptMatch.status === 'exact') {
         // Stored as the normal path stores it (T3).
@@ -530,11 +562,14 @@ export class SandboxAgentProvider implements AgentProvider {
 
     if (request.task.providerClass === 'deterministic') {
       await sandbox.mkdir('/workspace/private', { recursive: true })
-      await this.prepareSandbox(sandbox, request)
+      // Preflight prepares its workspace first, so its commands can use what preparation installs.
+      await this.prepareSandbox(sandbox, request, requestDigest)
       await writeAccepted(sandbox, request, this.artifacts)
       await clearUntrustedTaskOutputs(sandbox,
         [...request.task.output.requiredFiles, ...(request.optionalOutputFiles ?? [])], request.repairFiles)
-      return this.preflight(sandbox, request)
+      const passed = await this.preflight(sandbox, request)
+      if (request.task.promptKind === 'preflight') await this.createBuildSnapshot(sandbox, request, sandboxId)
+      return passed
     }
 
     const wrapperPath = '/workspace/private/agent-runner-with-receipt.mjs'
@@ -567,7 +602,7 @@ export class SandboxAgentProvider implements AgentProvider {
       const credentialEnv = { ...this.env }
       for (const name of [request.task.connection?.apiKeyEnv, ...modelHeaderCredentialNames(request.task.connection), request.nativeSearchConnection?.apiKeyEnv,
         request.task.credentialSource === undefined ? undefined : subscriptionCredentialSource(request.task),
-        ...(request.task.fallbackCredentialSources ?? [])]) {
+        ...(request.task.fallbackCredentialSources ?? []), ...advisorCredentialNames(request.task)]) {
         if (name !== undefined) {
           const value = await this.credential(name)
           if (value === null) throw new PermanentRunFailure(`agent credential ${name} is missing`, 'missing-credentials')
@@ -617,6 +652,14 @@ export class SandboxAgentProvider implements AgentProvider {
         }
       } catch (error) {
         if (error instanceof RunFailure) throw error
+        if (error instanceof RunCommandConflict && error.message === unsettledTaskLaunch && request.task.optional === true) {
+          // An optional task whose earlier launch never settled is skipped on
+          // its own; the earlier claim stays for cancellation to settle.
+          lifecycleLog('optional-launch-unsettled', { runId: request.runId, taskId: request.task.id,
+            attempt: request.attempt, requestDigest, taskExecutionId: request.taskExecutionId })
+          return this.nativeSessionUnavailable(request, { actorId: request.sessionId ?? request.task.id,
+            inputTokens: 0, outputTokens: 0, costUsd: 0 }, 0)
+        }
         if (error instanceof RunCommandConflict || error instanceof TypeError) {
           throw new PermanentRunFailure(`native launch authority conflict: ${error.message}`, 'integrity-failed', { cause: error })
         }
@@ -632,7 +675,7 @@ export class SandboxAgentProvider implements AgentProvider {
           const file = await observe(() => sandbox.readFile(resultPath), 'receipt-read')
           const match = classifyAgentExecutionReceipt(file.content, requestDigest)
           if (match.status === 'invalid') {
-            throw new PermanentRunFailure('sandbox execution receipt failed integrity validation', 'integrity-failed')
+            return this.rejectReceipt(sandbox, request, file.content, requestDigest, resultPath, 'claimed')
           }
           if (match.status === 'exact') {
             // Stored as the normal path stores it (T3).
@@ -664,17 +707,13 @@ export class SandboxAgentProvider implements AgentProvider {
               runId: request.runId, taskId: request.task.id, attempt: request.attempt,
               requestDigest, sandboxId, processId, claimAgeMs,
             })
-            throw new AgentAttemptFailure(
-              'the admitted execution lost its Sandbox process and durable receipt; a replacement attempt is required',
-              { includeDiagnosticsInRepair: false },
-            )
+            await this.settleLostLaunch(request, requestDigest, sandboxId, processId)
+            throw new AgentAttemptFailure(lostProcessMessage, { includeDiagnosticsInRepair: false })
           }
           const alreadyRevoked = await sandbox.exists(`${launchFencePath}/revoked`)
           if (alreadyRevoked.exists) {
-            throw new AgentAttemptFailure(
-              'the admitted execution lost its Sandbox process and durable receipt; a replacement attempt is required',
-              { includeDiagnosticsInRepair: false },
-            )
+            await this.settleLostLaunch(request, requestDigest, sandboxId, processId)
+            throw new AgentAttemptFailure(lostProcessMessage, { includeDiagnosticsInRepair: false })
           }
           process = await observe(() => sandbox.getProcess(processId), 'process-lookup')
           if (process === null) throw new AgentExecutionPending(processId, 'unavailable')
@@ -687,6 +726,12 @@ export class SandboxAgentProvider implements AgentProvider {
         // Target-controlled setup runs before the credential-bearing process
         // exists. The durable claim and grace clock protect this bounded work.
         await this.prepareSandbox(sandbox, request, requestDigest)
+        // Clear an earlier request's receipt before the guard exists, so a setup that dies later cannot
+        // leave it to be read as this process's result. Setup clears it again before the ready marker.
+        const stale = await sandbox.exec(`rm -f ${resultPath}`, { timeout: 10_000 })
+        if (!stale.success) {
+          throw new PermanentRunFailure(`stale agent result cleanup failed: ${stale.stderr.slice(-2_000)}`, 'invalid-configuration')
+        }
         // The process holds an atomic local fence and cannot invoke the model
         // until setup publishes its request-bound ready marker.
         const guardedLaunch = `sh -c 'if mkdir ${launchFencePath} 2>/dev/null; then : > ${launchFencePath}/owner; else exit 75; fi; for i in $(seq 1 ${Math.ceil(workflowAttemptTimeoutMs / 1_000)}); do if [ -f ${launchReadyPath} ]; then exec node ${wrapperPath} ${requestPath} ${resultPath}; fi; sleep 1; done; exit 74'`
@@ -699,72 +744,19 @@ export class SandboxAgentProvider implements AgentProvider {
           runId: request.runId, taskId: request.task.id, attempt: request.attempt,
           requestDigest, sandboxId, processId,
         })
-        const revoked = await sandbox.exists(`${launchFencePath}/revoked`)
-        if (revoked.exists) throw new AgentExecutionPending(processId, 'unavailable')
-        await writeAccepted(sandbox, request, this.artifacts, { pocTests: await this.verifierReceivesPocTests(request) })
-        const nativeResume = request.continuationMode === 'resume'
-          && (request.nativeTransport !== undefined || request.formatRepairOrdinal !== undefined)
-        if (!nativeResume) await clearUntrustedTaskOutputs(sandbox,
-          [...request.task.output.requiredFiles, ...(request.optionalOutputFiles ?? [])], request.repairFiles)
-        if (request.task.promptKind === 'coverage-challenge') await ensureCoverageChallengeOutput(sandbox)
-        if (Object.keys(request.repairFiles).length > 0) {
-          await writeRepairBaseline(sandbox, request)
-          await sandbox.writeFile('/control/output-contract-diagnostics.json', canonicalJson({
-            schemaVersion: 1,
-            kind: 'canonical-output-contract-diagnostics',
-            taskId: request.task.id,
-            attempt: request.attempt - 1,
-            diagnostics: request.diagnostics,
-          }))
-          const readable = await sandbox.exec('chmod 0444 /control/output-contract-diagnostics.json', { timeout: 10_000 })
-          if (!readable.success) {
-            throw new PermanentRunFailure(`repair diagnostics permission failed: ${readable.stderr.slice(-2_000)}`, 'invalid-configuration')
-          }
-        } else if (!nativeResume) {
-          const template = await submissionTemplate(request.task, request.visibleArtifacts)
-          if (template !== null) {
-            const path = `/workspace/results/${SUBMISSION_PATH}`
-            await sandbox.mkdir('/workspace/results/.swarm', { recursive: true })
-            await sandbox.writeFile(path, template)
-            const writable = await sandbox.exec(`chown 10001:10001 ${path} && chmod 0600 ${path}`, { timeout: 10_000 })
-            if (!writable.success) {
-              throw new PermanentRunFailure(`submission template ownership failed: ${writable.stderr.slice(-2_000)}`, 'invalid-configuration')
-            }
-          }
-        }
-        await sandbox.writeFile(requestPath, canonicalJson({ ...requestBody, requestDigest }))
-        await sandbox.writeFile(wrapperPath, agentExecutionReceiptWrapper)
-        if (request.task.providerClass === 'additive') {
-          // Native DSH's HOME layer overrides the installed runner's profile.
-          // Replace the complete configuration only while a new launch is fenced;
-          // receipt recovery and process observation never rewrite an active lane.
-          await sandbox.writeFile('/opt/dsh-home/cordis.patch.yml', renderDshReasoningPatch(requestBody)
-            + (nativeResume ? request.nativeTransport !== undefined
-              ? renderNativeSessionResumePatch(request.nativeTransport)
-              : renderNativeSessionIdPatch(request.sessionId!) : ''))
-          const readable = await sandbox.exec('chmod 0444 /opt/dsh-home/cordis.patch.yml', { timeout: 10_000 })
-          if (!readable.success) {
-            throw new PermanentRunFailure('native DSH configuration permission failed', 'invalid-configuration')
-          }
-          if (nativeDshHttp2) {
-            await sandbox.writeFile(nativeDshHttp2PreloadPath, nativeDshHttp2PreloadSource)
-            const preloadReadable = await sandbox.exec(
-              `chown root:root /control ${nativeDshHttp2PreloadPath} && chmod 0755 /control && chmod 0444 ${nativeDshHttp2PreloadPath}`,
-              { timeout: 10_000 },
-            )
-            if (!preloadReadable.success) {
-              throw new PermanentRunFailure('native DSH HTTP/2 preload permission failed', 'invalid-configuration')
-            }
-          }
-        }
-        const cleared = await sandbox.exec(`rm -f ${resultPath}`, { timeout: 10_000 })
-        if (!cleared.success) {
-          throw new PermanentRunFailure(`stale agent result cleanup failed: ${cleared.stderr.slice(-2_000)}`, 'invalid-configuration')
-        }
-        const revokedAfterSetup = await sandbox.exists(`${launchFencePath}/revoked`)
-        if (revokedAfterSetup.exists) throw new AgentExecutionPending(processId, 'unavailable')
-        await sandbox.writeFile(launchReadyPath, 'ready')
+        await this.completeLaunchSetup(sandbox, request, requestBody, requestDigest, processId,
+          { requestPath, resultPath, wrapperPath, launchFencePath, launchReadyPath })
       }
+    } else if (await this.launchSetupUnfinished(sandbox, process, launchFencePath, launchReadyPath, observe)) {
+      // The step that started the guard died before the ready marker (for example
+      // when the isolate ran out of memory). Steps of one Workflow never overlap,
+      // so finish the same request's setup instead of waiting out the guard.
+      lifecycleLog('launch-setup-resumed', {
+        runId: request.runId, taskId: request.task.id, attempt: request.attempt,
+        requestDigest, sandboxId, processId,
+      })
+      await this.completeLaunchSetup(sandbox, request, requestBody, requestDigest, processId,
+        { requestPath, resultPath, wrapperPath, launchFencePath, launchReadyPath })
     }
     // Retry immutable request metadata on every owner observation. The paid
     // process is already registered (and setup has released new launches), so
@@ -817,11 +809,22 @@ export class SandboxAgentProvider implements AgentProvider {
       // hold a completed exact receipt behind the Workflow observation step.
       const failure = agentResultReadFailure({ success: exitCode === 0, exitCode, stderr: '' }, error)
       if (exitCode === 0) throw new TransientRunFailure(failure.message, { cause: error })
-      throw new AgentAttemptFailure(failure.message, { cause: error })
+      return { exitedWithoutResult: failure, cause: error }
     })
+    if ('exitedWithoutResult' in raw) {
+      return this.exitedWithoutResult(sandbox, request, requestDigest, sandboxId, processId, exitCode, raw.cause)
+    }
     const parsedResult = parseExactAgentExecutionReceipt(raw.content, requestDigest)
     if (parsedResult === null) {
-      throw new PermanentRunFailure('agent result receipt does not match the exact request', 'integrity-failed')
+      // A failed process that left an earlier request's receipt in place wrote none of its own (its launch
+      // setup ended before clearing the file): record it as exited without a result, not as a rejected receipt.
+      if (exitCode !== 0 && classifyAgentExecutionReceipt(raw.content, requestDigest).status === 'stale') {
+        await sandbox.exec(`mv -f -- ${resultPath} /workspace/private/agent-result.stale-${requestDigest}.json`, { timeout: 30_000 })
+          .catch(() => {})
+        return this.exitedWithoutResult(sandbox, request, requestDigest, sandboxId, processId, exitCode,
+          new Error('the result file held an earlier request\'s receipt'))
+      }
+      return this.rejectReceipt(sandbox, request, raw.content, requestDigest, resultPath, 'completed')
     }
     const result = { ...parsedResult, stderr: this.redactKnownCredentials(parsedResult.stderr) }
     try {
@@ -841,6 +844,8 @@ export class SandboxAgentProvider implements AgentProvider {
     // Terminal capture begins only after the exact paid execution receipt is
     // durable. Its fixed slice budget cannot affect payment/retry evidence.
     await this.drainAgentLogs(sandbox, request, requestDigest)
+    // The container is still up here: see whether Codex refreshed the login it was given.
+    if (taskBackend(request.task) === 'codex') await this.observeCodexLoginRotation(sandbox, request)
     return this.agentResult(sandbox, request, result, requestDigest, exitCode === 0)
   }
 
@@ -854,7 +859,8 @@ export class SandboxAgentProvider implements AgentProvider {
       if (startedAt === undefined) throw new Error('agent log request lacks its native launch claim')
       let researcherProtocol: string | undefined
       try {
-        researcherProtocol = (await this.runs.getRelease(request.releaseDigest)).body.definition.prompts.researcherProtocol
+        researcherProtocol = poolPromptDefinition((await this.runs.getRelease(request.releaseDigest)).body.definition,
+          request.task.modelPool).prompts.researcherProtocol
       } catch {}
       const recordedPrompt = this.redactKnownCredentials(request.prompt)
       if (recordedPrompt !== request.prompt) throw new Error('agent prompt contains a known credential')
@@ -980,6 +986,88 @@ export class SandboxAgentProvider implements AgentProvider {
       files: {}, assertions: [], protocol: {}, modelCalls, unavailableReason: 'platform-interruption' }
   }
 
+  /** The process was observed to exit non-zero and left no result file. That
+   * exit is terminal evidence: keep it as a receipt with no recorded usage, so
+   * the launch claim settles like any failed attempt and the retry can reserve
+   * its own launch. Without this, the open claim made the retry fail the run. */
+  /**
+   * A receipt that is not this request's exact one fails the attempt, not the run: the runner retries it like
+   * any failed attempt. The reason is logged (field names and size, never content), and the file is moved
+   * aside, kept for diagnosis, so the next attempt cannot read it again. A deterministic task still stops the run.
+   */
+  private async rejectReceipt(sandbox: SandboxClient, request: AgentRequest, content: string, requestDigest: string,
+    resultPath: string, source: 'recovered' | 'claimed' | 'completed'): Promise<never> {
+    const reason = explainAgentExecutionReceipt(content, requestDigest)
+    lifecycleLog('receipt-rejected', { runId: request.runId, taskId: request.task.id, attempt: request.attempt,
+      requestDigest, source, reason })
+    if (request.task.providerClass === 'deterministic') {
+      throw new PermanentRunFailure(`sandbox execution receipt failed integrity validation: ${reason}`, 'integrity-failed')
+    }
+    await sandbox.exec(`mv -f -- ${resultPath} /workspace/private/agent-result.rejected-${requestDigest}.json`, { timeout: 30_000 })
+      .catch(() => {})
+    throw new AgentAttemptFailure(`the agent runner's receipt was rejected (${reason}); the attempt is retried`, {
+      usage: rejectedReceiptUsage(content), includeDiagnosticsInRepair: false })
+  }
+
+  /** A revoked launch whose process is gone: no executor can still run it, so record a terminal
+   * receipt and settle its claim. An open claim would stop every later save of the run once the
+   * wave ends without this occurrence. A failed save or settle is only logged: the replacement
+   * attempt goes ahead as it did before. */
+  private async settleLostLaunch(request: AgentRequest, requestDigest: string, sandboxId: string, processId: string): Promise<void> {
+    const receipt: import('./agent-execution-receipt.js').AgentExecutionReceipt = {
+      requestDigest, exitCode: 137,
+      actorId: `${request.task.providerClass}-${request.runId}-${request.task.id}-${request.attempt}-lost-process`,
+      files: {}, inputTokens: 0, outputTokens: 0, costUsd: 0, costAccountingComplete: false,
+      stderr: lostProcessMessage,
+    }
+    try {
+      await this.executionReceipts.put(request.runId, requestDigest, receipt, request)
+      lifecycleLog('receipt-durable', {
+        runId: request.runId, taskId: request.task.id, attempt: request.attempt,
+        requestDigest, sandboxId, processId, exitCode: receipt.exitCode, source: 'lost-process',
+      })
+      await this.settleControlledLaunch(request, receipt, requestDigest)
+    } catch (error) {
+      // A cancellation that already won keeps its own path.
+      if (error instanceof AgentExecutionPending) throw error
+      // Otherwise keep the replacement attempt as before; only the claim stays open.
+      lifecycleLog('lost-launch-settle-failed', {
+        runId: request.runId, taskId: request.task.id, attempt: request.attempt, requestDigest, sandboxId, processId,
+        error: this.redactKnownCredentials(error instanceof Error ? error.message : String(error)).slice(0, 300),
+      })
+    }
+  }
+
+  private async exitedWithoutResult(sandbox: SandboxClient, request: AgentRequest, requestDigest: string,
+    sandboxId: string, processId: string, exitCode: number, cause: unknown): Promise<AgentResult> {
+    const receipt: import('./agent-execution-receipt.js').AgentExecutionReceipt = {
+      requestDigest, exitCode,
+      actorId: `${request.task.providerClass}-${request.runId}-${request.task.id}-${request.attempt}-exited-without-result`,
+      files: {}, inputTokens: 0, outputTokens: 0, costUsd: 0, costAccountingComplete: false,
+      stderr: `sandbox agent process failed (${exitCode}) before writing result`,
+    }
+    lifecycleLog('result-missing-after-exit', {
+      runId: request.runId, taskId: request.task.id, attempt: request.attempt,
+      requestDigest, sandboxId, processId, exitCode,
+      error: this.redactKnownCredentials(cause instanceof Error ? cause.message : String(cause)).slice(0, 500),
+    })
+    try {
+      await this.executionReceipts.put(request.runId, requestDigest, receipt, request)
+    } catch (error) {
+      lifecycleLog('receipt-persist-failed', {
+        runId: request.runId, taskId: request.task.id, attempt: request.attempt,
+        requestDigest, sandboxId, processId, exitCode, error: error instanceof Error ? error.name : 'unknown',
+      })
+      throw error
+    }
+    lifecycleLog('receipt-durable', {
+      runId: request.runId, taskId: request.task.id, attempt: request.attempt,
+      requestDigest, sandboxId, processId, exitCode, source: 'exited-without-result',
+    })
+    await this.drainAgentLogs(sandbox, request, requestDigest)
+    return this.agentResult(sandbox, request, receipt, requestDigest, false)
+  }
+
   private async agentResult(
     sandbox: SandboxClient,
     request: AgentRequest,
@@ -1062,7 +1150,7 @@ export class SandboxAgentProvider implements AgentProvider {
     }
     try {
       const check = request.task.providerClass === 'deterministic' ? assertSupervisorTaskAdmission : assertNativeTaskAdmission
-      await check(state, request, digest => this.runs.getRelease(digest), this.runs.executionSources())
+      await check(state, request, digest => this.runs.getRelease(digest), this.runs.executionSources({ shared: true }))
     } catch (cause) {
       if (cause instanceof RunFailure || cause instanceof AgentExecutionPending) throw cause
       if (cause instanceof RunCommandConflict) throw new TransientRunFailure('task selection changed; reload before execution', { cause })
@@ -1230,6 +1318,89 @@ export class SandboxAgentProvider implements AgentProvider {
     return true
   }
 
+  /** The guard of this request holds its fence and still waits for a ready marker that no step wrote. */
+  private async launchSetupUnfinished(sandbox: SandboxClient, process: SandboxProcess, launchFencePath: string,
+    launchReadyPath: string, observe: <T>(operation: () => Promise<T>, operationName: string) => Promise<T>): Promise<boolean> {
+    if ((await observe(() => sandbox.exists(launchReadyPath), 'ready-exists')).exists) return false
+    if (!(await observe(() => sandbox.exists(`${launchFencePath}/owner`), 'fence-owner-exists')).exists) return false
+    const status = await observe(() => process.getStatus(), 'process-status')
+    return status === 'running' || status === 'starting'
+  }
+
+  /** Setup after the guarded process starts: mounts, request, configuration, then the ready marker.
+   * A launch step that dies partway leaves the guard waiting; a later step finishes setup here. */
+  private async completeLaunchSetup(sandbox: SandboxClient, request: AgentRequest,
+    requestBody: ReturnType<typeof executionRequestBody>, requestDigest: string, processId: string,
+    paths: { requestPath: string, resultPath: string, wrapperPath: string, launchFencePath: string, launchReadyPath: string }): Promise<void> {
+    const { requestPath, resultPath, wrapperPath, launchFencePath, launchReadyPath } = paths
+    const nativeDshHttp2 = usesNativeDshHttp2(request.task)
+    const revoked = await sandbox.exists(`${launchFencePath}/revoked`)
+    if (revoked.exists) throw new AgentExecutionPending(processId, 'unavailable')
+    await writeAccepted(sandbox, request, this.artifacts, { pocTests: await this.verifierReceivesPocTests(request) })
+    const nativeResume = request.continuationMode === 'resume'
+      && (request.nativeTransport !== undefined || request.formatRepairOrdinal !== undefined)
+    if (!nativeResume) await clearUntrustedTaskOutputs(sandbox,
+      [...request.task.output.requiredFiles, ...(request.optionalOutputFiles ?? [])], request.repairFiles)
+    if (request.task.promptKind === 'coverage-challenge') await ensureCoverageChallengeOutput(sandbox)
+    if (Object.keys(request.repairFiles).length > 0) {
+      await writeRepairBaseline(sandbox, request)
+      await sandbox.writeFile('/control/output-contract-diagnostics.json', canonicalJson({
+        schemaVersion: 1,
+        kind: 'canonical-output-contract-diagnostics',
+        taskId: request.task.id,
+        attempt: request.attempt - 1,
+        diagnostics: request.diagnostics,
+      }))
+      const readable = await sandbox.exec('chmod 0444 /control/output-contract-diagnostics.json', { timeout: 10_000 })
+      if (!readable.success) {
+        throw new PermanentRunFailure(`repair diagnostics permission failed: ${readable.stderr.slice(-2_000)}`, 'invalid-configuration')
+      }
+    } else if (!nativeResume) {
+      const template = await submissionTemplate(request.task, request.visibleArtifacts)
+      if (template !== null) {
+        const path = `/workspace/results/${SUBMISSION_PATH}`
+        await sandbox.mkdir('/workspace/results/.swarm', { recursive: true })
+        await sandbox.writeFile(path, template)
+        const writable = await sandbox.exec(`chown 10001:10001 ${path} && chmod 0600 ${path}`, { timeout: 10_000 })
+        if (!writable.success) {
+          throw new PermanentRunFailure(`submission template ownership failed: ${writable.stderr.slice(-2_000)}`, 'invalid-configuration')
+        }
+      }
+    }
+    await sandbox.writeFile(requestPath, canonicalJson({ ...requestBody, requestDigest }))
+    await sandbox.writeFile(wrapperPath, agentExecutionReceiptWrapper)
+    if (request.task.providerClass === 'additive') {
+      // Native DSH's HOME layer overrides the installed runner's profile.
+      // Replace the complete configuration only while a new launch is fenced;
+      // receipt recovery and process observation never rewrite an active lane.
+      await sandbox.writeFile('/opt/dsh-home/cordis.patch.yml', renderDshReasoningPatch(requestBody)
+        + (nativeResume ? request.nativeTransport !== undefined
+          ? renderNativeSessionResumePatch(request.nativeTransport)
+          : renderNativeSessionIdPatch(request.sessionId!) : ''))
+      const readable = await sandbox.exec('chmod 0444 /opt/dsh-home/cordis.patch.yml', { timeout: 10_000 })
+      if (!readable.success) {
+        throw new PermanentRunFailure('native DSH configuration permission failed', 'invalid-configuration')
+      }
+      if (nativeDshHttp2) {
+        await sandbox.writeFile(nativeDshHttp2PreloadPath, nativeDshHttp2PreloadSource)
+        const preloadReadable = await sandbox.exec(
+          `chown root:root /control ${nativeDshHttp2PreloadPath} && chmod 0755 /control && chmod 0444 ${nativeDshHttp2PreloadPath}`,
+          { timeout: 10_000 },
+        )
+        if (!preloadReadable.success) {
+          throw new PermanentRunFailure('native DSH HTTP/2 preload permission failed', 'invalid-configuration')
+        }
+      }
+    }
+    const cleared = await sandbox.exec(`rm -f ${resultPath}`, { timeout: 10_000 })
+    if (!cleared.success) {
+      throw new PermanentRunFailure(`stale agent result cleanup failed: ${cleared.stderr.slice(-2_000)}`, 'invalid-configuration')
+    }
+    const revokedAfterSetup = await sandbox.exists(`${launchFencePath}/revoked`)
+    if (revokedAfterSetup.exists) throw new AgentExecutionPending(processId, 'unavailable')
+    await sandbox.writeFile(launchReadyPath, 'ready')
+  }
+
   /** Stop the agent-user processes an earlier attempt left in this sandbox. An image without
    * the script skips this, and a failed sweep is only logged: neither stops the launch. */
   private async stopLeftoverAgentProcesses(sandbox: SandboxClient, request: AgentRequest,
@@ -1248,6 +1419,166 @@ export class SandboxAgentProvider implements AgentProvider {
     }
   }
 
+  /** After a passed preflight: build the tests once as the agent user and snapshot this container, so the run's
+   * later containers start with the build in place. A failed build fails preflight (unless the build is optional);
+   * a failed snapshot is only logged, and agents then build in their own containers as before. */
+  private async createBuildSnapshot(sandbox: SandboxClient, request: AgentRequest, sandboxId: string): Promise<void> {
+    const release = await this.runs.getRelease(request.releaseDigest)
+    const runtime = release.body.definition.target.runtime
+    const plan = runtime.buildSnapshot
+    if (plan === undefined) return
+    const key = buildSnapshotKey(request.runId)
+    const fields = { runId: request.runId, taskId: request.task.id, attempt: request.attempt, sandboxId }
+    if (await this.env.ARTIFACTS.head(key) !== null) {
+      lifecycleLog('build-snapshot-exists', fields)
+      return
+    }
+    const directory = `/workspace/source/${runtime.workspacePreparation?.workingDirectory ?? '.'}`
+    const owned = await sandbox.exec('chown -R 10001:10001 /workspace/source /workspace/home', { timeout: 10 * 60_000 })
+    if (!owned.success) throw new PermanentRunFailure('build snapshot workspace ownership setup failed', 'invalid-configuration')
+    const script = ['set -e', ...plan.commands].join('\n')
+    const log = '/workspace/private/build-snapshot.log'
+    const started = Date.now()
+    let built: { success: boolean, exitCode?: number, stderr: string }
+    try {
+      built = await sandbox.exec(`cd ${shellQuote(directory)} && { setpriv --reuid=10001 --regid=10001 --init-groups --inh-caps=-all `
+        + `--ambient-caps=-all /bin/bash -c ${shellQuote(script)} >${log} 2>&1; status=$?; tail -c 4000 ${log} >&2; exit $status; }`, {
+        timeout: plan.timeoutMinutes * 60_000,
+        env: { HOME: '/workspace/home', USER: 'ack3agent', LOGNAME: 'ack3agent' },
+      })
+    } catch (error) {
+      built = { success: false, stderr: `build snapshot commands did not finish within ${plan.timeoutMinutes} minutes: ${String(error).slice(0, 300)}` }
+    }
+    const buildMs = Date.now() - started
+    if (!built.success) {
+      lifecycleLog('build-snapshot-build-failed', { ...fields, exitCode: built.exitCode ?? null, buildMs })
+      if (runtime.buildRequired === false) return
+      throw new PermanentRunFailure(`build snapshot commands failed: ${this.redactKnownCredentials(built.stderr.slice(-2_000))}`, 'preflight-failed')
+    }
+    // Later tasks write their own results and control files; the marker tells a restored container what ran.
+    await sandbox.writeFile(BUILD_SNAPSHOT_MARKER_PATH, canonicalJson({ schemaVersion: 1, runId: request.runId,
+      releaseDigest: request.releaseDigest, commands: plan.commands, builtAt: new Date().toISOString(), buildMs }))
+    await sandbox.exec(`rm -rf -- ${log} /workspace/results/* /workspace/results/.[!.]* ${TIME_BUDGET_PATH}`, { timeout: 60_000 })
+    try {
+      const snapshot = await sandbox.snapshot(snapshotName(request.runId))
+      await this.env.ARTIFACTS.put(key, canonicalJson({ schemaVersion: 1, runId: request.runId,
+        releaseDigest: request.releaseDigest, snapshot, sandboxId, buildMs, createdAt: new Date().toISOString() }),
+      { httpMetadata: { contentType: 'application/json' } })
+      lifecycleLog('build-snapshot-created', { ...fields, snapshotId: snapshot.id, bytes: snapshot.size, buildMs })
+    } catch (error) {
+      lifecycleLog('build-snapshot-failed', { ...fields, buildMs, error: String(error).slice(0, 300) })
+    }
+  }
+
+  /** The Codex login for a task: the uploaded one, or with ACK3_CODEX_LOGIN_RENEWAL=on the engine-renewed one.
+   * `container` is what a container gets: with renewal on, the login without its refresh token. */
+  private async codexLogin(request: AgentRequest): Promise<{ full: string, container: string, renewed: boolean } | null> {
+    const source = subscriptionCredentialSource(request.task)!
+    const seed = await this.credential(source)
+    if (seed === null) return null
+    if (this.env.ACK3_CODEX_LOGIN_RENEWAL !== 'on') return { full: seed, container: seed, renewed: false }
+    const key = await this.credential('ACK3_CODEX_LOGIN_KEY')
+    if (key === null) {
+      throw new PermanentRunFailure('ACK3_CODEX_LOGIN_RENEWAL is on, but ACK3_CODEX_LOGIN_KEY is missing', 'missing-credentials')
+    }
+    const keeper = new CodexLoginKeeper(this.env.ARTIFACTS, key, { log: (event, fields) => lifecycleLog(event,
+      { runId: request.runId, taskId: request.task.id, ...fields }) })
+    const login = await keeper.loginFor(source, seed,
+      request.task.credentialSource === undefined ? this.env.ACK3_CODEX_WORKSPACE_ID : undefined)
+    // Renewed tokens are redacted from logs like the uploaded ones.
+    if (login.full !== seed) this.credentialValues.set(`CODEX_RENEWED_${source}`, login.full)
+    return { ...login, renewed: true }
+  }
+
+  /** Before a stored Codex login goes into a container: refuse one for another workspace, and warn when Codex
+   * will refresh it on start (that spends the stored refresh token for every other container). */
+  private async checkCodexLogin(request: AgentRequest, auth: string): Promise<void> {
+    const source = subscriptionCredentialSource(request.task)!
+    const facts = await codexLoginFacts(auth)
+    const fields = { runId: request.runId, taskId: request.task.id, attempt: request.attempt, source }
+    if (facts === null) {
+      lifecycleLog('codex-login-unreadable', fields)
+      return
+    }
+    // An explicitly selected account names its own workspace; the default login must match the runtime's.
+    const mismatch = codexLoginMismatch(facts, request.task.credentialSource === undefined ? this.env.ACK3_CODEX_WORKSPACE_ID : undefined)
+    if (mismatch !== null) throw new PermanentRunFailure(`Codex login check failed for ${source}: ${mismatch}`, 'invalid-configuration')
+    const age = codexLoginAgeDays(facts)
+    if (age !== null && age >= CODEX_LOGIN_REFRESH_DAYS - 0.5) {
+      lifecycleLog('codex-login-stale', { ...fields, lastRefresh: facts.lastRefresh, ageDays: Math.floor(age * 10) / 10,
+        note: 'Codex refreshes a login this old on start; the stored copy is then spent. Log in again and upload it.' })
+    }
+  }
+
+  /** After a Codex task: if Codex refreshed the login in this container, the stored copy's refresh token is spent.
+   * Record it (no tokens: digests and times only) so the operator knows to log in again. Never fails the task. */
+  private async observeCodexLoginRotation(sandbox: SandboxClient, request: AgentRequest): Promise<void> {
+    const source = subscriptionCredentialSource(request.task)
+    const fields = { runId: request.runId, taskId: request.task.id, attempt: request.attempt, source }
+    try {
+      if (source === undefined) return
+      const stored = await this.credential(source)
+      if (stored === null) return
+      const current = await sandbox.exists('/codex-home/auth.json')
+      if (!current.success || !current.exists) return
+      const [storedFacts, containerFacts] = await Promise.all([codexLoginFacts(stored),
+        codexLoginFacts((await sandbox.readFile('/codex-home/auth.json')).content)])
+      if (storedFacts === null || containerFacts === null || containerFacts.refreshDigest === null
+        || containerFacts.refreshDigest === storedFacts.refreshDigest) return
+      const sameIdentity = sameCodexIdentity(storedFacts, containerFacts)
+      lifecycleLog('codex-login-rotated', { ...fields, storedLastRefresh: storedFacts.lastRefresh,
+        containerLastRefresh: containerFacts.lastRefresh, sameIdentity })
+      await this.env.ARTIFACTS.put(codexLoginRotationKey(source), JSON.stringify({ schemaVersion: 1, source,
+        runId: request.runId, taskId: request.task.id, observedAt: new Date().toISOString(),
+        storedLastRefresh: storedFacts.lastRefresh, containerLastRefresh: containerFacts.lastRefresh, sameIdentity,
+        storedRefreshDigest: storedFacts.refreshDigest, containerRefreshDigest: containerFacts.refreshDigest }),
+      { httpMetadata: { contentType: 'application/json' } })
+    } catch (error) {
+      lifecycleLog('codex-login-observation-failed', { ...fields, error: error instanceof Error ? error.name : 'unknown' })
+    }
+  }
+
+  /** The run's build snapshot for a model task's new container, when the release has one and preflight made it. */
+  private async buildSnapshotFor(request: AgentRequest): Promise<{ id: string } | undefined> {
+    if (request.task.providerClass === 'deterministic') return undefined
+    const release = await this.runs.getRelease(request.releaseDigest)
+    if (release.body.definition.target.runtime.buildSnapshot === undefined) return undefined
+    let record: { schemaVersion?: unknown, runId?: unknown, releaseDigest?: unknown, snapshot?: { id?: unknown } }
+    try {
+      const object = await this.env.ARTIFACTS.get(buildSnapshotKey(request.runId))
+      if (object === null) return undefined
+      record = JSON.parse(await object.text()) as typeof record
+    } catch (error) {
+      lifecycleLog('build-snapshot-unreadable', { runId: request.runId, taskId: request.task.id, error: String(error).slice(0, 300) })
+      return undefined
+    }
+    if (record.schemaVersion !== 1 || record.runId !== request.runId || record.releaseDigest !== request.releaseDigest
+      || typeof record.snapshot?.id !== 'string' || record.snapshot.id === '') return undefined
+    return { id: record.snapshot.id }
+  }
+
+  /** Tell the agent that the build is already in a container restored from the build snapshot. */
+  private async noteBuildSnapshot(sandbox: SandboxClient, request: AgentRequest): Promise<void> {
+    if (request.task.providerClass === 'deterministic') return
+    const marker = await sandbox.exists(BUILD_SNAPSHOT_MARKER_PATH)
+    if (!marker.success || !marker.exists) return
+    let commands: string[] = []
+    try {
+      const parsed = JSON.parse((await sandbox.readFile(BUILD_SNAPSHOT_MARKER_PATH)).content) as { commands?: unknown }
+      if (Array.isArray(parsed.commands)) commands = parsed.commands.filter((item): item is string => typeof item === 'string')
+    } catch { return }
+    if (commands.length === 0) return
+    const note = buildSnapshotNote(commands)
+    const noted = await sandbox.exec(`grep -qF 'Build snapshot:' /control/workspace-environment.md 2>/dev/null `
+      + `|| printf '%s\n' ${shellQuote(note)} >> /control/workspace-environment.md`, { timeout: 10_000 })
+    if (!noted.success) lifecycleLog('build-snapshot-note-failed', { runId: request.runId, taskId: request.task.id })
+  }
+
+  /** The audit's sealed container size, or undefined for the default size. */
+  private async containerSize(request: AgentRequest): Promise<import('./contracts.js').ContainerSize | undefined> {
+    return (await this.runs.getRelease(request.releaseDigest)).body.definition.target.runtime.container
+  }
+
   /** Only a verifier in a keepPocs release gets the discovery PoC tests. */
   private async verifierReceivesPocTests(request: AgentRequest): Promise<boolean> {
     if (request.task.promptKind !== 'verification') return false
@@ -1256,14 +1587,25 @@ export class SandboxAgentProvider implements AgentProvider {
 
   private async prepareSandbox(sandbox: SandboxClient, request: AgentRequest, requestDigest?: string): Promise<void> {
     const release = await this.runs.getRelease(request.releaseDigest)
+    // The task's pool may replace the protocol and scope rules with its own texts.
+    const texts = poolPromptDefinition(release.body.definition, request.task.modelPool)
     await sandbox.mkdir('/workspace/private', { recursive: true })
     await sandbox.mkdir('/control', { recursive: true })
     const privateMode = await sandbox.exec('chmod 0700 /workspace/private', { timeout: 10_000 })
     if (!privateMode.success) throw new PermanentRunFailure('private workspace permissions failed', 'invalid-configuration')
     await sandbox.writeFile('/control/researcher-protocol.md',
-      `${release.body.definition.prompts.researcherProtocol}\n\nWorkspace facts: /control/workspace-environment.md\n`)
+      `${texts.prompts.researcherProtocol}\n\nWorkspace facts: /control/workspace-environment.md\n`)
+    // ack3-time-left reads this attempt's budget; a reused container never shows another task's budget.
+    const budgetMinutes = request.task.promptKind === 'research' ? release.body.definition.researchTimeBudgetMinutes
+      : request.task.promptKind === 'negative-review' ? release.body.definition.negativeReviewTimeBudgetMinutes
+        : request.task.promptKind === 'verification' ? release.body.definition.verificationTimeBudgetMinutes : undefined
+    const budgetWritten = budgetMinutes !== undefined
+      ? (await sandbox.writeFile(TIME_BUDGET_PATH, canonicalJson({ startedAt: new Date().toISOString(), minutes: budgetMinutes })),
+        await sandbox.exec(`chmod 0444 ${TIME_BUDGET_PATH}`, { timeout: 10_000 }))
+      : await sandbox.exec(`rm -f ${TIME_BUDGET_PATH}`, { timeout: 10_000 })
+    if (!budgetWritten.success) throw new PermanentRunFailure('time budget file setup failed', 'invalid-configuration')
     // A copy agents can reread when a long session no longer holds the start of its prompt.
-    if (release.body.definition.policy.scope !== undefined) await sandbox.writeFile(auditScopePath, `${auditScopeHeader(release.body.definition)}\n`)
+    if (release.body.definition.policy.scope !== undefined) await sandbox.writeFile(auditScopePath, `${auditScopeHeader(texts)}\n`)
     // What `ack3-submit` needs to rerun the Worker's checks: the task's output contract and accepted inputs.
     if (request.task.submitCheck === true) {
       await sandbox.writeFile(SUBMIT_CHECK_CONTEXT_PATH, canonicalJson(submitCheckContext(request.task,
@@ -1287,7 +1629,7 @@ export class SandboxAgentProvider implements AgentProvider {
       await sandbox.writeFile(`/workspace/private/source-tree-${tree}`, tree)
     }
     const profile = release.body.definition.target.runtime.workspacePreparation
-    if (profile !== undefined && request.task.providerClass !== 'deterministic') {
+    if (profile !== undefined) {
       const profileDigest = await sha256(canonicalJson(profile))
       const prepare = () => sandbox.exec('/usr/local/bin/ack3-prepare-workspace', {
         cwd: '/workspace/source', timeout: 9 * 60_000,
@@ -1320,7 +1662,15 @@ export class SandboxAgentProvider implements AgentProvider {
         }
         throw new PermanentRunFailure(`workspace preparation failed: ${prepared.stderr.slice(-2_000)}`, 'preflight-failed')
       }
+      const size = release.body.definition.target.runtime.container
+      if (size !== undefined) {
+        // The image writes the default size into its note; state the sealed one.
+        const noted = await sandbox.exec(`sed -i 's|^Resources: .*$|${resourcesNote(size)}|' /control/workspace-environment.md`,
+          { timeout: 10_000 })
+        if (!noted.success) lifecycleLog('workspace-resources-note-failed', { runId: request.runId, taskId: request.task.id })
+      }
     } else {
+      const documentText = await sandbox.exists(documentTextIndexPath)
       await sandbox.writeFile('/control/workspace-environment.md', [
         '# Workspace environment', '',
         ...(release.body.definition.target.runtime.buildRequired === false ? ['The baseline build is optional for this audit and may fail here. Check whether the project builds before relying on tests; if it does not, work from the source.', ''] : []),
@@ -1329,9 +1679,12 @@ export class SandboxAgentProvider implements AgentProvider {
         'Project dependencies and dynamic test readiness are unverified in this workspace.', '',
         'Optional OS tools: `sudo -n /usr/local/bin/ack3-install-os-packages PACKAGE` installs literal packages from configured repositories in this workspace. Use project-local package managers for project dependencies.',
         'GitHub CLI: `gh` works when the audit provides a read-only `GH_TOKEN`; without one, use `git clone` or `curl` for public GitHub data. Keep GitHub searches generic so they reveal nothing about the target.',
-        ...workspaceLimitNotes(release.body.definition.target.runtime.commandTimeoutMinutes), '',
+        ...(documentText.success && documentText.exists ? [documentTextNote] : []),
+        ...workspaceLimitNotes(release.body.definition.target.runtime.commandTimeoutMinutes,
+          release.body.definition.target.runtime.container), '',
       ].join('\n'))
     }
+    await this.noteBuildSnapshot(sandbox, request)
     if (taskBackend(request.task) === 'claude') {
       const prepared = await sandbox.exec('install -d -m 0700 -o 10001 -g 10001 /workspace/home /workspace/home/.claude /workspace/results /workspace/accepted && chown -R 10001:10001 /workspace/home /workspace/results /workspace/accepted /workspace/source', { timeout: 10_000 })
       if (!prepared.success) throw new PermanentRunFailure('Claude workspace ownership setup failed', 'invalid-configuration')
@@ -1339,10 +1692,20 @@ export class SandboxAgentProvider implements AgentProvider {
     if (taskBackend(request.task) === 'codex') {
       // Resolve on every attempt so the existing log redaction cache remains
       // populated, but never stage the bootstrap over an existing native home.
-      const auth = await this.credential(subscriptionCredentialSource(request.task)!)
-      if (auth === null) throw new PermanentRunFailure('core provider credentials are missing', 'missing-credentials')
+      const login = await this.codexLogin(request)
+      if (login === null) throw new PermanentRunFailure('core provider credentials are missing', 'missing-credentials')
+      const auth = login.full
       const nativeAuth = await sandbox.exists('/codex-home/auth.json')
-      if (nativeAuth.exists) {
+      // With renewal on, a container never renews its copy, so a resumed session can take the current one.
+      if (nativeAuth.exists && login.renewed) {
+        await this.checkCodexLogin(request, auth)
+        await sandbox.writeFile('/workspace/private/codex-auth.json', login.container)
+        const installed = await sandbox.exec('/usr/local/bin/ack3-install-codex-auth', {
+          env: { ACK3_CODEX_WORKSPACE_ID: codexWorkspaceId(auth, this.env.ACK3_CODEX_WORKSPACE_ID,
+            request.task.credentialSource !== undefined) }, timeout: 10_000,
+        })
+        if (!installed.success) throw new PermanentRunFailure('Codex auth installation failed', 'invalid-configuration')
+      } else if (nativeAuth.exists) {
         // Codex rotates its refresh token in this file. Reinstalling the sealed
         // bootstrap credential on a resumed session can restore a spent token.
         const parseable = await sandbox.exec('node -e \'try { const fs = require("node:fs"); const auth = JSON.parse(fs.readFileSync("/codex-home/auth.json", "utf8")); if (!auth || typeof auth !== "object" || Array.isArray(auth) || Object.keys(auth).length === 0) process.exit(1) } catch { process.exit(1) }\'', { timeout: 10_000 })
@@ -1355,7 +1718,8 @@ export class SandboxAgentProvider implements AgentProvider {
         if (request.continuationMode === 'resume') {
           throw new PermanentRunFailure('native Codex auth is missing for resumed session', 'missing-credentials')
         }
-        await sandbox.writeFile('/workspace/private/codex-auth.json', auth)
+        await this.checkCodexLogin(request, auth)
+        await sandbox.writeFile('/workspace/private/codex-auth.json', login.container)
         const installed = await sandbox.exec('/usr/local/bin/ack3-install-codex-auth', {
           env: { ACK3_CODEX_WORKSPACE_ID: codexWorkspaceId(auth, this.env.ACK3_CODEX_WORKSPACE_ID,
             request.task.credentialSource !== undefined) }, timeout: 10_000,
@@ -1419,4 +1783,28 @@ export class SandboxAgentProvider implements AgentProvider {
       protocol: {}, inputTokens: 0, outputTokens: 0, costUsd: 0,
     }
   }
+}
+
+/** R2 key of a run's build snapshot handle (Cloudflare keeps the snapshot for 30 days from creation or last restore). */
+export function buildSnapshotKey(runId: string): string {
+  return `build-snapshots/${encodeURIComponent(runId)}.json`
+}
+
+function snapshotName(runId: string): string {
+  const name = `build-${runId.toLowerCase().replace(/[^a-z0-9-]+/g, '-')}`.slice(0, 63).replace(/-+$/, '')
+  return /^[a-z0-9][a-z0-9-]{0,62}$/.test(name) ? name : 'build-snapshot'
+}
+
+export function buildSnapshotNote(commands: readonly string[]): string {
+  return `Build snapshot: this workspace started from the audit's build snapshot. These commands already ran here as your user: ${
+    commands.map(command => `\`${command}\``).join('; ')}. Their build output is in place: reuse it and rebuild only what you change.`
+}
+
+function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`
+}
+
+/** R2 key of the last observed in-container refresh of a Codex login (times and digests only, never tokens). */
+export function codexLoginRotationKey(source: string): string {
+  return `codex-login/rotations/${encodeURIComponent(source)}.json`
 }

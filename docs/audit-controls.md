@@ -14,13 +14,32 @@ pnpm --dir cloudflare/engine audit0 status AUDIT_ID
 pnpm --dir cloudflare/engine audit0 controls AUDIT_ID
 pnpm --dir cloudflare/engine audit0 control AUDIT_ID 'COMMAND_JSON'
 pnpm --dir cloudflare/engine audit0 controls AUDIT_ID COMMAND_ID
+pnpm --dir cloudflare/engine audit0 fork-check SOURCE_CONFIG NEW_CONFIG STAGE_ID
+pnpm --dir cloudflare/engine audit0 refork AUDIT_ID RELEASE_DIGEST stage:STAGE_ID|checkpoint:DIGEST|frontier [RUNTIME_RELEASE_JSON]
 ```
 
 `ACK3_ENGINE_URL`, `ACK3_EXPERIMENT_ID` and `CONTROL_API_TOKEN` are set as in
 [Run an audit](running-audit.md#set-up). `status` summarizes progress, holds
-and fork lineage; `controls AUDIT_ID` returns the command revision and the
-`stateReference` a fork needs; `controls AUDIT_ID COMMAND_ID` shows one
-command's outcome.
+and fork lineage; `controls AUDIT_ID` returns the command revision, the
+`stateReference` a fork needs and the audit's `runtimeRelease`; `controls AUDIT_ID COMMAND_ID` shows one
+command's outcome. A refused request prints its HTTP status and the server's
+message, for example an audit that belongs to another experiment than
+`ACK3_EXPERIMENT_ID`.
+
+`fork-check` needs no server. It runs the engine's fork compatibility check on
+two configs or sealed releases (`release:export` output) and prints both release
+digests and either `"ok": true` or the reason the engine would refuse the fork.
+Compare `sourceReleaseDigest` with the source audit's release: a config edited
+since it was published seals to another digest. A frontier fork is checked by the
+engine only.
+
+`refork` recovers a stopped audit in one step: it cancels a failed audit and
+waits for the cancel, reads the retired `stateReference`, revision and
+`runtimeRelease` from `controls`, and sends the fork with the published
+`RELEASE_DIGEST`. While the cancelled audit is still retiring its native work, the
+fork is refused ("requires verified native retirement"); `refork` retries it every
+5 seconds with a new command ID until it is accepted. A running audit is refused. Pass a runtime release JSON file to
+fork onto another runtime.
 
 ## Commands
 
@@ -35,6 +54,7 @@ operator decisions, independently of agent progress. A new command whose
 | --- | --- |
 | `pause` | Stops admitting tasks in its scope. Admitted tasks finish. |
 | `continue` | Lifts the pause with exactly the same scope. If no active pause has that scope, the command is rejected with `no-matching-pause` and its detail lists the active pauses. |
+| `close` | Ends discovery: admitted agents finish, no new wave starts, then synthesis runs. Scope is the discovery stage. It cannot be undone. |
 | `cancel` | Fences the run, settles native work, keeps all evidence, stops the audit. Scope is the whole audit. |
 | `fork` | Starts a child audit from saved work under a new manifest. The parent is unchanged. |
 
@@ -58,6 +78,50 @@ can take up to 5 minutes to resume.
 
 A `202` records the command. The applied command carries the settlement
 receipt once the effect is verified.
+
+### Stop a pool after N waves
+
+A pool pause can name `fromWave`: the pool's discovery waves from that wave on
+(waves count from 0) are not admitted, and its other work is not paused. To let
+`pool-b` finish its current wave and stop after two waves in total:
+
+```json
+{
+  "id": "pool-b-two-waves",
+  "expectedRevision": 1,
+  "action": "pause",
+  "scope": { "kind": "pool", "poolId": "pool-b", "fromWave": 2 },
+  "reason": "Two waves are enough for this pool"
+}
+```
+
+A cap past the pool's last wave is rejected with `scope-unavailable`. The other
+pools continue. When they are done, discovery waits instead of closing, because
+the capped pool still has configured waves. Then either send `continue` with
+the same scope to run the remaining waves, or close discovery (below).
+
+### Close discovery
+
+```json
+{
+  "id": "close-discovery-1",
+  "expectedRevision": 2,
+  "action": "close",
+  "scope": { "kind": "stage", "stageId": "discovery" },
+  "reason": "Enough research; go on to synthesis"
+}
+```
+
+Agents already admitted finish their work; no new wave starts, also not in a
+paused pool. When nothing is in flight, discovery ends with reason
+`operator-closed`, and its evidence names the command and each pool's
+completed waves. Synthesis then runs as usual. A second `close`, or a `close`
+after discovery, is rejected. A `close` stays in force after later pauses.
+
+With `"discoveryLimitAction": "hold"` in the config, discovery does not close by
+itself at its wave, time or budget limit; the dashboard shows that it holds.
+Send `close` to go on, or cancel and fork with more waves, time or budget.
+Saturation (`stopOnSaturation`) still closes it.
 
 ## Change models, prompts or budgets
 

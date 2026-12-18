@@ -6,7 +6,7 @@ import { taskAttemptRejections } from './attempt-policy.js'
 import { frozenAdmissionArtifacts } from './frozen-inputs.js'
 import { nativeWorkspaceKey } from './native-workspace.js'
 import { persistedTerminalTaskFailures, adjustableTaskFailure } from './execution-failures.js'
-import { discoveryAdmissionAllowed, discoveryClosureDecision } from './discovery-policy.js'
+import { discoveryAdmissionAllowed, discoveryClosureDecision, discoveryPoolWaveCount } from './discovery-policy.js'
 import { applicableAvailabilityBoundaries, type ImportedAvailabilityContext } from './execution-availability.js'
 import { ExecutionReleases, type ReleaseLoader } from './execution-releases.js'
 import { cleanupWorkspaceTasks, groupWorkspaceAllocations, selectedMutationOwner, type OwnedWorkspaceResolver } from './execution-workspaces.js'
@@ -58,7 +58,8 @@ import {
 import { compareText } from './text-order.js'
 
 export interface StageEndDecision {
-  reason: 'two-distinct-complete-saturation-cohorts' | 'phase-deadline' | 'insufficient-time-for-full-wave' | 'measured-budget-inability'
+  reason: 'two-distinct-complete-saturation-cohorts' | 'phase-deadline' | 'insufficient-time-for-full-wave' | 'measured-budget-inability' | 'operator-closed'
+    | 'steering-flat'
   evidence: unknown
 }
 
@@ -312,6 +313,7 @@ async function runTask(input: {
     throw new AgentExecutionPending(`${task.id}:provider-backoff`, 'unavailable')
   }
   let lastRequest: AgentRequest | null = null
+  let lastInterruption: 'platform-interruption' | null = null
   for (let attempt = firstAttempt; attempt <= (formatRepairOrdinal === undefined ? attemptLimit + backoffCount : firstAttempt); attempt += 1) {
     const execution = await artifactExecution({ state: input.state, configuration: input.configuration, task, attempt,
       inputArtifacts, store: input.artifactStore })
@@ -395,6 +397,8 @@ async function runTask(input: {
       ...(nativeTransport === undefined ? {} : { nativeTransport }),
       ...(input.definition.target.runtime.commandTimeoutMinutes === undefined ? {}
         : { commandTimeoutMs: input.definition.target.runtime.commandTimeoutMinutes * 60_000 }),
+      ...(task.advisor === undefined || input.definition.prompts.advisorSystem === undefined ? {}
+        : { advisorInstructions: input.definition.prompts.advisorSystem }),
     }
     let admissionDigest: string | undefined
     {
@@ -498,35 +502,11 @@ async function runTask(input: {
       if (error instanceof UnobservableAgentExecution) {
         throw new TaskRunFailure(`${task.id}: ${error.message}`, rejections, error)
       }
-      const unavailableReason = task.providerClass === 'additive' && task.optional === true
-        ? additivePlatformInterruption(error)
-        : null
-      if (unavailableReason !== null) {
-        return {
-          kind: 'accepted',
-          execution, inputArtifacts,
-          ...(admissionDigest === undefined ? {} : { admissionDigest }),
-          taskIndex: input.taskIndex,
-          attempt,
-          promptDigest,
-          rejections,
-          result: {
-            status: 'additive-unavailable',
-            actorId: `deepseek-${unavailableReason}-${input.state.runId}-${task.id}`,
-            model: task.model,
-            provider: providerIdentity(task),
-            files: {},
-            assertions: [],
-            protocol: {},
-            inputTokens: 0,
-            outputTokens: 0,
-            costUsd: 0,
-            modelCalls: 1,
-            unavailableReason,
-          },
-        }
-      }
-      if (isTransientRunFailure(error)) {
+      // A platform interruption is retried like any failed attempt; an optional lane drops out only
+      // once its attempts are used up (see the end of this function).
+      lastInterruption = task.providerClass === 'additive' && task.optional === true
+        ? additivePlatformInterruption(error) : null
+      if (lastInterruption === null && isTransientRunFailure(error)) {
         throw new AgentExecutionPending(`${task.id}:attempt-${attempt}`, 'unavailable', { cause: error })
       }
       lastError = error
@@ -572,7 +552,7 @@ async function runTask(input: {
       // Infrastructure retries and permanent preflight/configuration failures
       // are supervisor decisions. They never consume an agent repair attempt,
       // and a Workflow retry cannot grant a new repair allowance.
-      if (error instanceof RunFailure) {
+      if (error instanceof RunFailure && lastInterruption === null) {
         throw new TaskRunFailure(`${task.id}: ${error.message}`, rejections, error)
       }
       if (error instanceof AgentAttemptFailure && error.nativeTerminalCustody !== undefined) {
@@ -589,6 +569,12 @@ async function runTask(input: {
       )).length
       if (formatRepairOrdinal !== undefined
         ? priorCorrectionTransport + 1 < retryAttemptLimit(task) : attempt - backoffCount < attemptLimit) {
+        // A start that failed before any model request retries in a new container: a reused container that
+        // hung once tended to hang again. The lane's earlier waves reach the retry through accepted artifacts.
+        if (task.providerClass === 'additive' && error instanceof AgentAttemptFailure && error.noModelRequest
+          && error.nativeTransport === undefined && error.nativeTerminalCustody === undefined) {
+          await freshWorkspaceForRetry(input.provider, input.state.runId, task, execution.mutationOwner)
+        }
         return { kind: 'retry-required', taskIndex: input.taskIndex, attempt, promptDigest, rejections }
       }
     }
@@ -602,11 +588,50 @@ async function runTask(input: {
     await input.provider.disposeWorkspace?.({ runId: input.state.runId, workspaceKey: await nativeWorkspaceKey(task),
       ...(lastRequest.execution?.mutationOwner === undefined ? {} : { mutationOwner: lastRequest.execution.mutationOwner }) })
   }
+  // An optional lane that used all its attempts gives up this wave instead of failing the audit; its pool goes on.
+  // Its last failed attempt becomes the unavailable record (an attempt is either rejected or accepted, never both)
+  // and keeps that attempt's usage. Work still held by a native session keeps the old path, so nothing stays unsettled.
+  const final = rejections.at(-1)
+  if (task.providerClass === 'additive' && task.optional === true && !retainedNativeWork
+    && lastRequest !== null && final !== undefined && final.execution !== undefined && final.attempt === lastRequest.attempt) {
+    const reason = lastInterruption ?? 'repair-exhausted'
+    const usage = final.usage
+    return {
+      kind: 'accepted', taskIndex: input.taskIndex, attempt: final.attempt, promptDigest: final.promptDigest,
+      execution: final.execution, inputArtifacts,
+      ...(final.admissionDigest === undefined ? {} : { admissionDigest: final.admissionDigest }),
+      rejections: rejections.slice(0, -1),
+      result: {
+        status: 'additive-unavailable', actorId: `deepseek-${reason}-${input.state.runId}-${task.id}`,
+        model: task.model, provider: providerIdentity(task), files: {}, assertions: [], protocol: {},
+        inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, costUsd: usage.costUsd,
+        ...(usage.rawInputTokens === undefined ? {} : { rawInputTokens: usage.rawInputTokens }),
+        ...(usage.cachedInputTokens === undefined ? {} : { cachedInputTokens: usage.cachedInputTokens }),
+        ...(usage.cacheAccountingComplete === undefined ? {} : { cacheAccountingComplete: usage.cacheAccountingComplete }),
+        ...(usage.costAccountingComplete === undefined ? {} : { costAccountingComplete: usage.costAccountingComplete }),
+        modelCalls: usage.modelCalls > 0 ? 1 : 0,
+        unavailableReason: reason,
+      },
+    }
+  }
   const message = formatRepairOrdinal === formatRepairLimit && rejections.some(rejection => rejection.outputDigest !== null)
     ? `output correction exhausted after ${formatRepairLimit} turns`
     : lastError instanceof Error ? lastError.message : String(lastError)
   throw new TaskRunFailure(`${task.id}: ${message}`, rejections,
     new PermanentRunFailure(`${task.id}: ${message}`, 'agent-repair-exhausted', { cause: lastError }))
+}
+
+/** Best effort: a failed disposal leaves the retry in the old container, as before. */
+async function freshWorkspaceForRetry(provider: AgentProvider, runId: string, task: TaskDefinition,
+  mutationOwner: ArtifactExecution['mutationOwner']): Promise<void> {
+  if (provider.disposeWorkspace === undefined) return
+  try {
+    await provider.disposeWorkspace({ runId, workspaceKey: await nativeWorkspaceKey(task),
+      ...(mutationOwner === undefined ? {} : { mutationOwner }) })
+  } catch (error) {
+    console.warn(JSON.stringify({ event: 'fresh-workspace-for-retry-failed', runId, taskId: task.id,
+      error: error instanceof Error ? error.name : 'unknown' }))
+  }
 }
 
 function disposeAllocations(provider: AgentProvider, runId: string,
@@ -616,6 +641,35 @@ function disposeAllocations(provider: AgentProvider, runId: string,
     return provider.disposeWorkspace!({ runId, workspaceKey,
       ...(mutationOwner === undefined ? {} : { mutationOwner }) })
   })
+}
+
+/** Release the lane containers of discovery pools that used all their waves and have nothing in
+ * flight, instead of keeping them running until discovery ends. Best effort: discovery's end
+ * disposes every lane again, so a failure here is only logged. Returns the pools it handled. */
+async function disposeFinishedPoolLanes(provider: AgentProvider, state: RunState, stage: StageDefinition,
+  definition: ExperimentDefinition, released: ReadonlySet<string>, seed?: StageForkSeed, owned?: OwnedWorkspaceResolver): Promise<string[]> {
+  const scheduler = state.discoveryScheduler
+  if (provider.disposeWorkspace === undefined || scheduler === undefined) return []
+  const finished = scheduler.pools.filter(pool => !released.has(pool.poolId)
+    && pool.nextWaveIndex >= discoveryPoolWaveCount(stage, pool.poolId)
+    && !scheduler.admissions.some(admission => admission.poolId === pool.poolId)).map(pool => pool.poolId)
+  if (finished.length === 0) return []
+  try {
+    const recorded = await cleanupWorkspaceTasks(definition, state, seed, owned)
+    const busy = new Set(recorded.filter(value => value.active || value.admitted).map(value => value.workspaceKey))
+    const groups = (await groupWorkspaceAllocations(recorded.filter(value => value.stageId === stage.id
+      && value.task.workspaceMode === 'continuation' && finished.includes(configuredResearchTaskPoolId(value.task) ?? '')
+      && !busy.has(value.workspaceKey)), state.runId))
+    const receipts = await Promise.allSettled(disposeAllocations(provider, state.runId, groups))
+    console.log(canonicalJson({ schemaVersion: 1, kind: 'pool-lanes-released', runId: state.runId, pools: finished,
+      workspaceKeys: groups.map(group => group.workspaceKey).toSorted(),
+      deferred: receipts.flatMap((receipt, index) => receipt.status === 'fulfilled' && receipt.value?.status !== 'deferred'
+        ? [] : [groups[index]!.workspaceKey]) }))
+  } catch (error) {
+    console.log(canonicalJson({ schemaVersion: 1, kind: 'pool-lanes-release-failed', runId: state.runId, pools: finished,
+      error: error instanceof Error ? error.message.slice(0, 300) : 'unknown' }))
+  }
+  return finished
 }
 
 async function disposeDiscoveryLanes(provider: AgentProvider, state: RunState, stage: StageDefinition,
@@ -645,7 +699,7 @@ export async function disposeTerminalWorkspaces(
   const releases = state.forkOrigin === undefined ? undefined
     : await ExecutionReleases.create(definition, state, options.loadRelease, options.loadExecution)
   const recorded = await cleanupWorkspaceTasks(definition, state,
-    releases?.importedSeed, options.loadOwnedWorkspaces)
+    releases?.importedSeedView, options.loadOwnedWorkspaces)
   if (recorded.some(record => record.active || record.admitted)) throw new Error('completed cleanup contains unfinished native work')
   const workspaceKeys = [...new Set(recorded.filter(record => record.evidenced).map(record => record.workspaceKey))].toSorted()
   if (provider.disposeWorkspace === undefined) {
@@ -963,6 +1017,7 @@ export async function runIndependentDiscoveryTick(input: {
     }
   }
 
+  const releasedPools = new Set<string>()
   for (const admission of machine.view().discoveryScheduler!.admissions) await launch(admission)
   await admitRunnablePools()
   let terminalFailure: unknown = null
@@ -999,7 +1054,13 @@ export async function runIndependentDiscoveryTick(input: {
       cohortCompleted ||= outcome.status === 'completed'
       materialAdvanced ||= outcome.materialDelta
     }
-    if (cohortCompleted && terminalFailure === null) await admitRunnablePools()
+    if (cohortCompleted && terminalFailure === null) {
+      await admitRunnablePools()
+      if (!controlsBlocked && machine.view().status === 'running') {
+        for (const poolId of await disposeFinishedPoolLanes(provider, machine.view(), stage, definition,
+          releasedPools, machine.importedSeedView, input.loadOwnedWorkspaces)) releasedPools.add(poolId)
+      }
+    }
   }
 
   if (terminalFailure !== null) {
@@ -1026,7 +1087,7 @@ export async function runIndependentDiscoveryTick(input: {
       + 'before any research was accepted', 'completion-contract-failed')
   }
   const decisionJournalHead = state.journal.at(-1)!.digest
-  const disposal = await disposeDiscoveryLanes(provider, state, stage, definition, machine.importedSeed, input.loadOwnedWorkspaces)
+  const disposal = await disposeDiscoveryLanes(provider, state, stage, definition, machine.importedSeedView, input.loadOwnedWorkspaces)
   // Disposal can await native cleanup. Never close a newer manifest/control frontier
   // using a decision computed before those changes.
   if (machine.view() !== state) return null
@@ -1057,7 +1118,7 @@ export async function runNextWave(input: {
   if (stage === undefined || wave === undefined) throw new Error(`invalid run cursor ${stageIndex}/${waveIndex}`)
 
   const currentConfiguration = executionConfiguration(state)
-  const imported = new Set(machine.importedSeed?.artifacts.map(value => value.taskId) ?? [])
+  const imported = new Set(machine.importedSeedView?.artifacts.map(value => value.taskId) ?? [])
   const selection = await Promise.all(wave.tasks.map(async (task, taskIndex) => {
     const occurrence = state.waveAdmission == null || imported.has(task.id) ? undefined : admittedTaskOccurrence(state.waveAdmission, task.id)
     const configuration = occurrence?.configuration ?? state.waveAdmission?.configuration ?? currentConfiguration

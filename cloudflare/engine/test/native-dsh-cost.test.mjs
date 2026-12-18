@@ -69,3 +69,18 @@ test('unknown rates or invalid token partitions cannot be presented as complete'
   assert.deepEqual(dshCost({ ...usage, cachedInputTokens: 6_000 }, rates),
     { costUsd: 0, costAccountingComplete: false })
 })
+
+test('a stalled request adds the average step input at the uncached rate and marks the cost as an estimate', async () => {
+  const { dshStalledRequests } = await import('../container/dsh-usage.mjs')
+  const stall = JSON.stringify({ kind: 'native-dsh-transport-diagnostic', name: 'TimeoutReason', code: 'LLM_STREAM_IDLE_TIMEOUT', causeCode: null })
+  const connect = JSON.stringify({ kind: 'native-dsh-transport-diagnostic', name: 'TimeoutReason', code: 'CONNECT_TIMEOUT', causeCode: null })
+  assert.equal(dshStalledRequests(`noise\n${stall}\n${connect}\n${stall}\n{"kind":`), 2)
+  const usage = { rawInputTokens: 400_000, cachedInputTokens: 300_000, outputTokens: 1_000, usageComplete: true,
+    cacheAccountingComplete: true, steps: 2 }
+  const plain = dshCost(usage, rates)
+  assert.deepEqual(plain, { costUsd: (100_000 * 2 + 300_000 * 0.5 + 1_000 * 5) / 1_000_000, costAccountingComplete: true })
+  // Two stalls, each estimated at the average step's 200,000 input tokens, uncached: $0.80 more.
+  const stalled = dshCost(usage, rates, false, 2)
+  assert.equal(Math.round((stalled.costUsd - plain.costUsd) * 1e6) / 1e6, 0.8)
+  assert.equal(stalled.costAccountingComplete, false)
+})

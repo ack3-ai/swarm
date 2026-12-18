@@ -14,7 +14,7 @@ test('sums step usage, includes cache input, and ignores duplicate events and fi
   assert.deepEqual(parse(session, one, two, two, final), {
     actorId: 'fixture-session', inputTokens: 250, rawInputTokens: 300,
     cachedInputTokens: 50, outputTokens: 15, usageComplete: true, cacheAccountingComplete: true,
-    providerHttpStatus: null, providerErrorCode: null,
+    providerHttpStatus: null, providerErrorCode: null, steps: 2,
   })
 })
 
@@ -32,7 +32,7 @@ test('retains all input when only some steps report cache reads', () => {
   assert.deepEqual(result, {
     actorId: 'fixture-session', inputTokens: 120, rawInputTokens: 120,
     cachedInputTokens: 90, outputTokens: 5, usageComplete: true, cacheAccountingComplete: false,
-    providerHttpStatus: null, providerErrorCode: null,
+    providerHttpStatus: null, providerErrorCode: null, steps: 2,
   })
 })
 
@@ -156,4 +156,19 @@ test('optional headers use existing credential references and reject unsafe head
     assert.throws(() => renderDshReasoningPatch({ ...input, connection: { ...connection, headersEnv } }))
   }
   assert.throws(() => renderDshReasoningPatch({ ...input, connection: { ...connection, baseUrl: 'http://localhost/v1' } }))
+})
+
+test('marks a provider route outage, also when sent as a 400, so the Worker waits instead of failing', () => {
+  const failed = error => parse(session, { type: 'status', phase: 'turn_end', reason: { kind: 'error', error } })
+  for (const message of [
+    'Provider: 400 {"error":{"code":"model_route_unavailable","message":"remaining routes have been retired"}}',
+    "The gateway could not reach the model's provider",
+    'provider stopped making progress',
+  ]) {
+    const usage = failed({ status: 400, code: 'INVALID_REQUEST', message })
+    assert.equal(usage.providerErrorCode, 'ROUTE_UNAVAILABLE', message)
+    assert.equal(usage.providerHttpStatus, 400)
+  }
+  assert.equal(failed({ status: 400, code: 'INVALID_REQUEST', message: 'bad tool schema' }).providerErrorCode, 'INVALID_REQUEST')
+  assert.equal(failed({ code: 'PI_AI_ERROR', message: 'Provider stopped making progress' }).providerErrorCode, 'ROUTE_UNAVAILABLE')
 })

@@ -4,7 +4,7 @@ import { assertExecutionPublication } from './prepared-execution.js'
 import { assertStateSelected } from './state-selection.js'
 import { sourceFenceWitness } from './source-fence.js'
 import { putSavedWork, readSavedWork, readSavedWorkDigest, savedWork, type SavedWork } from './saved-work.js'
-import { copyState, parseStateJson } from './state-copy.js'
+import { copyState, deepFreeze, parseStateJson, readStoredJson } from './state-copy.js'
 import { readFixtureCheckpoint } from './runtime-fixture-checkpoint.js'
 import { NativeCommandEvidence } from './native-command-evidence.js'
 import type { ExecutionSourceLoader } from './execution-lineage.js'
@@ -42,7 +42,26 @@ const releaseKey = (digest: string) => `releases/sha256/${digest}.json`
 const checkpointKey = (digest: string) => `checkpoints/sha256/${digest}.json`
 const completedCleanupKey = (runId: string, generation: number) =>
   `runs/${runId}/terminal-cleanup/${String(generation).padStart(12, '0')}.json`
-const routingSchemaReady = new WeakMap<D1Database, Promise<void>>()
+// Remembers only databases whose schema batch finished. A pending promise must
+// never be shared: Workers refuse to settle a promise for a request other than
+// the one that created it, so a shared one failed every later read in the isolate.
+const routingSchemaReady = new WeakSet<D1Database>()
+
+/** Journal fingerprints of states this isolate read and verified, by state key. A step reads its
+ * predecessor once; its write checks the history prefix against this fingerprint instead of reading
+ * and parsing the whole predecessor again, which was the largest allocation of a long audit's step. */
+const verifiedJournals = new Map<string, { length: number, digest: string }>()
+const verifiedJournalLimit = 32
+async function rememberVerifiedJournal(key: string, journal: RunState['journal']): Promise<void> {
+  verifiedJournals.delete(key)
+  verifiedJournals.set(key, { length: journal.length, digest: await sha256(journal) })
+  while (verifiedJournals.size > verifiedJournalLimit) verifiedJournals.delete(verifiedJournals.keys().next().value!)
+}
+
+/** Historical states are immutable by key. Share one verified, frozen copy of the most recent ones
+ * so a step that reads the same predecessor through several checks parses it once. */
+const sharedHistoricalStates = new Map<string, RunState>()
+const sharedHistoricalStateLimit = 2
 
 /** One writer belongs to one computation, never to a shared store/read cache. */
 export async function stateWriter(store: Pick<CloudflareRunStore, 'putState'>, predecessor: RunState | null) {
@@ -135,19 +154,48 @@ export class R2ArtifactStore implements ArtifactStore {
   }
 }
 
+/** A run state this large is logged as a warning when it is written. */
+export const stateWarningBytes = 15 * 1024 * 1024
+/** The experiment coordinator (128 MB) refuses to load a larger run state: a state well above this
+ * limit runs it out of memory on every attempt. */
+export const coordinatorStateLimitBytes = 24 * 1024 * 1024
+
+const megabytes = (bytes: number) => `${(bytes / 1024 / 1024).toFixed(1)} MB`
+
+/** Stored run states whose checkpoint bodies live once each under checkpoints/sha256/<digest>.json.
+ * The key, the pointer digest and every hash still cover the full state: only the stored bytes are smaller.
+ * In a long audit, checkpoints can make up most of the state's size. */
+export const STATE_FORMAT_CHECKPOINT_REFS = 'checkpoint-refs-v1'
+interface StoredCheckpointReference { digest: string, stored: 'r2' }
+
+export class StateTooLargeError extends Error {
+  override name = 'StateTooLargeError'
+  readonly code = 'state-too-large'
+  constructor(readonly runId: string, readonly bytes: number, readonly limit: number) {
+    super(`run state of ${runId} is ${megabytes(bytes)}, over the ${megabytes(limit)} the coordinator can load `
+      + 'without running out of memory; control commands for this run are refused')
+  }
+}
+
+export interface RunStoreOptions {
+  /** Refuse to load a run state over this many bytes (coordinator only). */
+  maxStateBytes?: number
+}
+
 export class CloudflareRunStore {
   constructor(
     private readonly packages: R2Bucket,
     private readonly artifacts: R2Bucket,
     private readonly index: D1Database,
+    private readonly options: RunStoreOptions = {},
   ) {}
 
   async putAgentDispatch(request: AgentRequest, nativeRequestDigest: string): Promise<void> {
     await new R2AgentDispatchStore(this.artifacts).put(request, nativeRequestDigest)
   }
 
-  async getAgentDispatch(runId: string, dispatchDigest: string) {
-    return new R2AgentDispatchStore(this.artifacts).get(runId, dispatchDigest)
+  async getAgentDispatch(runId: string, dispatchDigest: string, strings?: Map<string, string>) {
+    return new R2AgentDispatchStore(this.artifacts).get(runId, dispatchDigest, strings)
   }
 
   async activateRootExecution(runId: string, runtimeRelease: RuntimeRelease | undefined, dispatch: unknown) {
@@ -260,9 +308,11 @@ export class CloudflareRunStore {
     if (command.action !== 'fork') throw new TypeError('fork command is required')
     const readState = this.executionSources(), source = await readState(command.source.runId, command.source.state)
     if (canonicalJson(source.runtimeRelease) !== canonicalJson(producer)) throw new Error('saved-work producer does not own source version')
+    // The export only reads the source (the machine it builds copies it), so hand over this read
+    // instead of a copy: each copy of a long audit's state is tens of MB in a 128 MB isolate.
     const loadState: ExecutionSourceLoader = Object.assign((id: string, pointer: import('./run-state-pointer.js').RunStatePointer) =>
       id === source.runId && canonicalJson(pointer) === canonicalJson(command.source.state)
-        ? Promise.resolve(copyState(source)) : readState(id, pointer), readState)
+        ? Promise.resolve(source) : readState(id, pointer), readState)
     const sourceFence = ['failed', 'stopped'].includes(source.status) ? await this.readSourceFence(source) : undefined
     const artifacts = new R2ArtifactStore(this.artifacts)
     const prepared = await prepareStageForkSource({ source: command.source, ...forkBoundary(command),
@@ -327,15 +377,32 @@ export class CloudflareRunStore {
 
   private async archiveState(state: RunState): Promise<{ key: string; digest: string }> {
     RunMachine.assertProducedState(state)
-    const { bytes: content, digest: objectSha256 } = canonicalJsonBytes(state)
+    const { bytes: logical, digest } = canonicalJsonBytes(state)
     // R2 can commit before the D1 pointer update. A Workflow retry may then
     // reconstruct a different valid branch at the same generation. Bind the
     // immutable object key to its bytes so that orphaned writes cannot block
     // the retry; D1's generation CAS still chooses the single current branch.
-    const key = stateKey(state.runId, state.stateGeneration, objectSha256)
+    const key = stateKey(state.runId, state.stateGeneration, digest)
+    let content = logical, objectSha256 = digest
+    let format: Record<string, string> = {}
+    if (state.checkpoints.length > 0) {
+      // Every referenced body is stored before the state that names it.
+      for (const checkpoint of state.checkpoints) await this.storeCheckpointBody(checkpoint)
+      const stored = { ...state, checkpoints: state.checkpoints.map((checkpoint): StoredCheckpointReference =>
+        ({ digest: checkpoint.digest, stored: 'r2' })) }
+      ;({ bytes: content, digest: objectSha256 } = canonicalJsonBytes(stored))
+      format = { stateFormat: STATE_FORMAT_CHECKPOINT_REFS, logicalSha256: digest, logicalBytes: String(logical.byteLength) }
+    }
+    if (logical.byteLength >= stateWarningBytes) {
+      console.log(canonicalJson({ schemaVersion: 1, kind: 'run-state-size-warning', runId: state.runId,
+        generation: state.stateGeneration, bytes: logical.byteLength, storedBytes: content.byteLength,
+        coordinatorLimitBytes: coordinatorStateLimitBytes }))
+    }
     const verifyExisting = (existing: R2Object | null): void => {
-      if (existing === null || existing.customMetadata?.objectSha256 !== objectSha256
-        || existing.checksums.toJSON().sha256 !== objectSha256) {
+      // The same full state may already be stored in either format, for example by an older version.
+      const own = existing?.customMetadata?.objectSha256
+      if (existing === null || own === undefined || existing.checksums.toJSON().sha256 !== own
+        || (existing.customMetadata?.logicalSha256 ?? own) !== digest) {
         throw new Error(`run-state generation already exists with different bytes: ${state.runId}/${state.stateGeneration}`)
       }
     }
@@ -349,20 +416,60 @@ export class CloudflareRunStore {
     } else {
       const stored = await this.artifacts.put(key, content, {
         httpMetadata: { contentType: 'application/json' },
-        customMetadata: { status: state.status, experiment: state.experimentId, objectSha256, generation: String(state.stateGeneration) },
+        customMetadata: { status: state.status, experiment: state.experimentId, objectSha256, generation: String(state.stateGeneration), ...format },
         sha256: objectSha256,
         onlyIf: { etagDoesNotMatch: '*' },
       })
       if (stored === null) verifyExisting(await this.artifacts.head(key))
     }
-    return { key, digest: objectSha256 }
+    return { key, digest }
   }
 
-  /** Read immutable execution snapshots and source-owned saved work without replay. */
-  executionSources(): ExecutionSourceLoader {
-    const load: ExecutionSourceLoader = (executionId, pointer) => this.getStateAt(executionId, pointer)
+  /** Bodies already verified as stored by this store; each digest names exactly one body. */
+  private readonly storedCheckpoints = new Set<string>()
+
+  /** Store a checkpoint body by its digest, once. No route reservation: that stays with putCheckpoint. */
+  private async storeCheckpointBody(checkpoint: SealedCheckpoint): Promise<void> {
+    if (this.storedCheckpoints.has(checkpoint.digest)) return
+    const { bytes: content, digest: objectSha256 } = canonicalJsonBytes(checkpoint)
+    const verify = (existing: R2Object | null) => {
+      if (existing === null || existing.customMetadata?.bodySha256 !== checkpoint.digest
+        || existing.customMetadata?.objectSha256 !== objectSha256 || existing.checksums.toJSON().sha256 !== objectSha256) {
+        throw new Error(`checkpoint object differs: ${checkpoint.digest}`)
+      }
+    }
+    // Checkpoints are immutable and their prefix has an R2 lock rule: an existing object is
+    // verified, never written again (R2 refuses a write to a locked key even when it is conditional).
+    const existing = await this.artifacts.head(checkpointKey(checkpoint.digest))
+    if (existing !== null) verify(existing)
+    else {
+      let stored: R2Object | null
+      try {
+        stored = await this.artifacts.put(checkpointKey(checkpoint.digest), content, {
+          httpMetadata: { contentType: 'application/json' },
+          customMetadata: { bodySha256: checkpoint.digest, objectSha256, run: checkpoint.body.runId },
+          sha256: objectSha256,
+          onlyIf: { etagDoesNotMatch: '*' },
+        })
+      } catch (error) {
+        // Written meanwhile by another writer: the lock refuses the second write; the object decides.
+        const raced = await this.artifacts.head(checkpointKey(checkpoint.digest))
+        if (raced === null) throw error
+        stored = null
+      }
+      if (stored === null) verify(await this.artifacts.head(checkpointKey(checkpoint.digest)))
+    }
+    this.storedCheckpoints.add(checkpoint.digest)
+  }
+
+  /** Read immutable execution snapshots and source-owned saved work without replay. Custody checks
+   * use the default, which verifies stored bytes on every read; read-only hot paths (a step's machine,
+   * cancel evidence) pass `shared` to reuse this isolate's verified, frozen copies. */
+  executionSources(options: { shared?: boolean } = {}): ExecutionSourceLoader {
+    const shared = options.shared === true
+    const load: ExecutionSourceLoader = (executionId, pointer) => this.getStateAt(executionId, pointer, { shared })
     load.assertSelected = async state => { await assertStateSelected(this.index, state) }
-    load.readSavedWork = digest => readSavedWork(this.artifacts, digest)
+    load.readSavedWork = digest => readSavedWork(this.artifacts, digest, { shared })
     return load
   }
 
@@ -395,10 +502,17 @@ export class CloudflareRunStore {
         || authority.runtimeDigest !== await sha256(state.runtimeRelease ?? null)
         || (expected !== null && (!Number.isSafeInteger(expected.generation) || expected.generation < 1
           || !/^[a-f0-9]{64}$/.test(expected.digest)))) throw new Error('controlled state write requires its exact predecessor and authority')
-    const previous = expected != null ? await this.getStateAt(state.runId, expected) : null
-    if (previous !== null && (previous.journal.length > state.journal.length
-      || canonicalJson(state.journal.slice(0, previous.journal.length)) !== canonicalJson(previous.journal))) {
-      throw new Error('controlled state write changed its exact predecessor history')
+    if (expected != null) {
+      const key = stateKey(state.runId, expected.generation, expected.digest)
+      let known = verifiedJournals.get(key)
+      if (known === undefined) {
+        await this.getStateAt(state.runId, expected)
+        known = verifiedJournals.get(key)
+        if (known === undefined) throw new Error('controlled state write could not verify its exact predecessor')
+      }
+      if (known.length > state.journal.length || await sha256(state.journal.slice(0, known.length)) !== known.digest) {
+        throw new Error('controlled state write changed its exact predecessor history')
+      }
     }
     const cancellation = state.journal.at(-2)?.type === 'run.cancelled'
       ? state.journal.at(-2)!.payload as AuditCancellationEffect : undefined
@@ -506,47 +620,118 @@ export class CloudflareRunStore {
       // Reload the authoritative state rather than making that race terminal.
       throw new TransientRunFailure(`stale run-state generation rejected; reload: ${state.runId}/${state.stateGeneration}`)
     }
+    // The written state is the next write's predecessor: fingerprint its history now, and
+    // release this run's older shared states so an isolate never holds two generations.
+    await rememberVerifiedJournal(key, state.journal)
+    for (const shared of [...sharedHistoricalStates.keys()]) {
+      if (shared.startsWith(`runs/${state.runId}/`)) sharedHistoricalStates.delete(shared)
+    }
     const selected = { generation: state.stateGeneration, digest: objectSha256 }
     return selected
   }
 
-  async getState(runId: string): Promise<RunState> {
-    const state = await this.getStateIfPresent(runId)
+  async getState(runId: string, options: { shared?: boolean } = {}): Promise<RunState> {
+    const state = await this.getStateIfPresent(runId, options)
     if (state === null) throw new Error(`run state is missing: ${runId}`)
     return state
   }
 
-  async getStateIfPresent(runId: string): Promise<RunState | null> {
+  /** The run state without its checkpoints, for readers that never use them (the coordinator's
+   * control commands). A state stored with checkpoint references is read without rebuilding them,
+   * so its memory is the stored size; the digest is still that of the full state. */
+  async getStateSummaryIfPresent(runId: string): Promise<{ state: Omit<RunState, 'checkpoints'>, digest: string } | null> {
     await this.ensureRoutingSchema()
     const pointer = await this.index.prepare('SELECT state_key, state_generation FROM experiment_runs WHERE run_id = ?1')
       .bind(runId).first<{ state_key: string, state_generation: number }>()
     if (pointer === null) return null
-    return this.readStateObject(runId, pointer)
+    const object = await this.artifacts.get(pointer.state_key)
+    if (object === null) throw new Error(`run state is missing: ${runId}`)
+    const format = object.customMetadata?.stateFormat
+    if (format !== undefined && format !== STATE_FORMAT_CHECKPOINT_REFS) {
+      throw new PermanentRunFailure(`run state format is unknown: ${runId}`, 'integrity-failed')
+    }
+    const limit = this.options.maxStateBytes
+    if (limit !== undefined && typeof object.size === 'number' && object.size > limit) {
+      try { await object.body?.cancel() } catch { /* Unread bodies are released anyway. */ }
+      throw new StateTooLargeError(runId, object.size, limit)
+    }
+    const stored = await readStoredJson(object)
+    const objectSha256 = stored.sha256
+    if (object.customMetadata?.objectSha256 !== objectSha256 || object.checksums.toJSON().sha256 !== objectSha256) {
+      throw new PermanentRunFailure(`run state object digest mismatch: ${runId}`, 'integrity-failed')
+    }
+    let state: RunState
+    try { state = parseStateJson<RunState>(stored.text()) }
+    catch (cause) { throw new PermanentRunFailure(`run state content is invalid: ${runId}`, 'integrity-failed', { cause }) }
+    if (state === null || typeof state !== 'object' || Array.isArray(state) || state.runId !== runId
+      || state.stateGeneration !== pointer.state_generation || object.customMetadata?.generation !== String(pointer.state_generation)) {
+      throw new PermanentRunFailure(`run state content is invalid: ${runId}`, 'integrity-failed')
+    }
+    const digest = format === undefined ? objectSha256 : object.customMetadata?.logicalSha256 ?? ''
+    if (!/^[0-9a-f]{64}$/.test(digest) || pointer.state_key !== stateKey(runId, pointer.state_generation, digest)) {
+      throw new PermanentRunFailure(`run state pointer digest mismatch: ${runId}`, 'integrity-failed')
+    }
+    const { checkpoints: _checkpoints, ...summary } = state
+    return { state: summary, digest }
+  }
+
+  /** The selected state. Read-only callers may pass `shared` for this isolate's frozen copy. */
+  async getStateIfPresent(runId: string, options: { shared?: boolean } = {}): Promise<RunState | null> {
+    await this.ensureRoutingSchema()
+    const pointer = await this.index.prepare('SELECT state_key, state_generation FROM experiment_runs WHERE run_id = ?1')
+      .bind(runId).first<{ state_key: string, state_generation: number }>()
+    if (pointer === null) return null
+    if (options.shared !== true) return this.readStateObject(runId, pointer)
+    return this.sharedState(pointer.state_key, () => this.readStateObject(runId, pointer))
+  }
+
+  private async sharedState(key: string, read: () => Promise<RunState>): Promise<RunState> {
+    const shared = sharedHistoricalStates.get(key)
+    if (shared !== undefined) return shared
+    const state = deepFreeze(await read())
+    sharedHistoricalStates.delete(key)
+    sharedHistoricalStates.set(key, state)
+    while (sharedHistoricalStates.size > sharedHistoricalStateLimit) sharedHistoricalStates.delete(sharedHistoricalStates.keys().next().value!)
+    return state
   }
 
   /** Reads exact historical bytes. Only a journal-bound reference proves that
-   * this object was selected; writing an orphan R2 state grants no authority. */
-  async getStateAt(runId: string, pointer: RunStatePointer): Promise<RunState> {
+   * this object was selected; writing an orphan R2 state grants no authority.
+   * Custody checks read and verify the stored bytes every time; read-only hot
+   * paths may pass `shared` to reuse this isolate's verified, frozen copy. */
+  async getStateAt(runId: string, pointer: RunStatePointer, options: { shared?: boolean } = {}): Promise<RunState> {
     if (!/^[a-z0-9][a-z0-9._-]{0,99}$/.test(runId) || !Number.isSafeInteger(pointer.generation)
       || pointer.generation < 1 || !/^[a-f0-9]{64}$/.test(pointer.digest)) throw new TypeError('state pointer is invalid')
-    return this.readStateObject(runId, {
-      state_key: stateKey(runId, pointer.generation, pointer.digest), state_generation: pointer.generation,
-    }, pointer.digest)
+    const key = stateKey(runId, pointer.generation, pointer.digest)
+    const read = () => this.readStateObject(runId, { state_key: key, state_generation: pointer.generation }, pointer.digest)
+    return options.shared === true ? this.sharedState(key, read) : read()
   }
 
   private async readStateObject(runId: string, pointer: { state_key: string, state_generation: number },
     expectedDigest?: string): Promise<RunState> {
     const object = await this.artifacts.get(pointer.state_key)
     if (object === null) throw new Error(`run state is missing: ${runId}`)
-    const content = await object.text()
-    const objectSha256 = await sha256(content)
-    if (object.customMetadata?.objectSha256 !== objectSha256
-      || object.checksums.toJSON().sha256 !== objectSha256
-      || (expectedDigest !== undefined && objectSha256 !== expectedDigest)) {
+    const format = object.customMetadata?.stateFormat
+    if (format !== undefined && format !== STATE_FORMAT_CHECKPOINT_REFS) {
+      throw new PermanentRunFailure(`run state format is unknown: ${runId}`, 'integrity-failed')
+    }
+    // The limit is about the full state this read builds, not the smaller stored object.
+    const logicalBytes = format === undefined ? object.size : Number(object.customMetadata?.logicalBytes)
+    const limit = this.options.maxStateBytes
+    if (limit !== undefined && typeof logicalBytes === 'number' && logicalBytes > limit) {
+      try { await object.body?.cancel() } catch { /* Unread bodies are released anyway. */ }
+      throw new StateTooLargeError(runId, logicalBytes, limit)
+    }
+    const stored = await readStoredJson(object)
+    const objectSha256 = stored.sha256
+    if (object.customMetadata?.objectSha256 !== objectSha256 || object.checksums.toJSON().sha256 !== objectSha256) {
       throw new PermanentRunFailure(`run state object digest mismatch: ${runId}`, 'integrity-failed')
     }
+    // One string pool for the state and its checkpoints: every checkpoint repeats the state's
+    // artifact records, and separate parses would keep each record's text once per checkpoint.
+    const strings = new Map<string, string>()
     let state: RunState
-    try { state = parseStateJson<RunState>(content) }
+    try { state = parseStateJson<RunState>(stored.text(), strings) }
     catch (cause) { throw new PermanentRunFailure(`run state content is invalid: ${runId}`, 'integrity-failed', { cause }) }
     if (state === null || typeof state !== 'object' || Array.isArray(state)) {
       throw new PermanentRunFailure(`run state content is invalid: ${runId}`, 'integrity-failed')
@@ -555,9 +740,30 @@ export class CloudflareRunStore {
       throw new PermanentRunFailure(`run state generation mismatch: ${runId}`, 'integrity-failed')
     }
     if (state.runId !== runId) throw new PermanentRunFailure(`run state identity mismatch: ${runId}`, 'integrity-failed')
-    if (pointer.state_key !== stateKey(runId, pointer.state_generation, objectSha256)) {
+    let digest = objectSha256
+    if (format === STATE_FORMAT_CHECKPOINT_REFS) {
+      const references = state.checkpoints as unknown as readonly StoredCheckpointReference[]
+      if (!Array.isArray(references) || references.some(reference => reference === null || typeof reference !== 'object'
+        || Object.keys(reference).sort().join(',') !== 'digest,stored' || reference.stored !== 'r2'
+        || !/^[0-9a-f]{64}$/.test(reference.digest))) {
+        throw new PermanentRunFailure(`run state checkpoint references are invalid: ${runId}`, 'integrity-failed')
+      }
+      // One at a time, so only one checkpoint's text is held at once.
+      const checkpoints: SealedCheckpoint[] = []
+      try { for (const reference of references) checkpoints.push(await this.getCheckpoint(reference.digest, strings)) }
+      catch (cause) { throw new PermanentRunFailure(`run state checkpoint is missing or differs: ${runId}`, 'integrity-failed', { cause }) }
+      state = { ...state, checkpoints }
+      // The rebuilt state must be exactly the state that was hashed into its key.
+      digest = await sha256(state)
+      if (digest !== object.customMetadata?.logicalSha256) {
+        throw new PermanentRunFailure(`run state rebuilt from its checkpoints differs: ${runId}`, 'integrity-failed')
+      }
+    }
+    if ((expectedDigest !== undefined && digest !== expectedDigest)
+      || pointer.state_key !== stateKey(runId, pointer.state_generation, digest)) {
       throw new PermanentRunFailure(`run state pointer digest mismatch: ${runId}`, 'integrity-failed')
     }
+    await rememberVerifiedJournal(pointer.state_key, state.journal)
     return state
   }
 
@@ -602,13 +808,8 @@ export class CloudflareRunStore {
   }
 
   async putCheckpoint(checkpoint: SealedCheckpoint): Promise<void> {
-    const { bytes: content, digest: objectSha256 } = canonicalJsonBytes(checkpoint)
-    await this.artifacts.put(checkpointKey(checkpoint.digest), content, {
-      httpMetadata: { contentType: 'application/json' },
-      customMetadata: { bodySha256: checkpoint.digest, objectSha256, run: checkpoint.body.runId },
-      sha256: objectSha256,
-      onlyIf: { etagDoesNotMatch: '*' },
-    })
+    // A fork's inherited checkpoints and a retried step's checkpoints already exist: verify, do not rewrite.
+    await this.storeCheckpointBody(checkpoint)
     if (checkpoint.body.runtimeRelease !== undefined) {
       await this.reserveCheckpointRoute(
         checkpoint.digest,
@@ -697,11 +898,16 @@ export class CloudflareRunStore {
     throw new Error(`runtime slot admission is temporarily unavailable: ${runtimeRelease.id}`)
   }
 
-  async lockOldestIdleRuntimeSlot(intent: string): Promise<{
+  /** Locks the oldest idle slot, or `slotId` when given and idle, so one
+   * slot can be updated out of turn (for example, a fix it alone needs). */
+  async lockOldestIdleRuntimeSlot(intent: string, slotId?: string): Promise<{
     slotId: string, generation: number, deployedAt: string, runtimeRelease: RuntimeRelease
   }> {
     if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(intent)) {
       throw new TypeError('rotation intent must be a UUID')
+    }
+    if (slotId !== undefined && !/^[a-z0-9][a-z0-9-]{0,62}$/.test(slotId)) {
+      throw new TypeError('rotation slot id is invalid')
     }
     await this.ensureRoutingSchema()
     const locked = await this.index.prepare(`
@@ -710,7 +916,7 @@ export class CloudflareRunStore {
         WHERE NOT EXISTS (
           SELECT 1 FROM runtime_slot_run_leases AS lease
           WHERE lease.slot_id = slot.slot_id AND lease.released_at IS NULL
-        )
+        ) AND (?3 IS NULL OR slot.slot_id = ?3)
         ORDER BY deployed_at ASC, slot_id ASC LIMIT 1
       )
       UPDATE runtime_slot_control
@@ -719,8 +925,23 @@ export class CloudflareRunStore {
       WHERE singleton = 1 AND enabled = 1 AND rotation_intent IS NULL
         AND EXISTS (SELECT 1 FROM candidate)
       RETURNING rotating_slot_id
-    `).bind(intent, new Date().toISOString()).first<{ rotating_slot_id: string }>()
-    if (locked === null) throw new Error('all runtime slots are busy or another rotation is unresolved')
+    `).bind(intent, new Date().toISOString(), slotId ?? null).first<{ rotating_slot_id: string }>()
+    if (locked === null) {
+      if (slotId === undefined) throw new Error('all runtime slots are busy or another rotation is unresolved')
+      // Name the runs that hold the slot. A failed run keeps its lease until it is
+      // cancelled: the cancel stops its containers, settles its launches and releases it.
+      const holders = await this.index.prepare(`
+        SELECT group_concat(holder, ', ') AS runs FROM (
+          SELECT lease.run_id || ' (' || COALESCE(run.status, 'no state') || ')' AS holder
+          FROM runtime_slot_run_leases lease LEFT JOIN experiment_runs run ON run.run_id = lease.run_id
+          WHERE lease.slot_id = ?1 AND lease.released_at IS NULL ORDER BY lease.run_id LIMIT 10)
+      `).bind(slotId).first<{ runs: string | null }>()
+      const runs = holders?.runs ?? null
+      throw new Error(runs === null
+        ? `runtime slot ${slotId} is unknown, disabled, or another rotation is unresolved`
+        : `runtime slot ${slotId} is held by open run leases: ${runs}. `
+          + 'Wait for running runs to finish; cancel failed or paused runs to release their lease.')
+    }
     const row = await this.index.prepare(`
       SELECT runtime_release_json, generation, deployed_at
       FROM runtime_slots WHERE slot_id = ?1
@@ -1251,7 +1472,7 @@ export class CloudflareRunStore {
     }
   }
 
-  async getCheckpoint(digest: string): Promise<SealedCheckpoint> {
+  async getCheckpoint(digest: string, strings = new Map<string, string>()): Promise<SealedCheckpoint> {
     if (!/^[0-9a-f]{64}$/.test(digest)) throw new TypeError('checkpoint digest is invalid')
     const object = await this.artifacts.get(checkpointKey(digest))
     if (object === null) throw new Error(`checkpoint is missing: ${digest}`)
@@ -1260,7 +1481,7 @@ export class CloudflareRunStore {
     if (object.customMetadata?.bodySha256 !== digest
       || object.customMetadata?.objectSha256 !== objectSha256
       || object.checksums.toJSON().sha256 !== objectSha256) throw new Error('checkpoint object digest mismatch')
-    const checkpoint = JSON.parse(content) as SealedCheckpoint
+    const checkpoint = parseStateJson<SealedCheckpoint>(content, strings)
     if (checkpoint.digest !== digest || await sha256(checkpoint.body) !== digest) throw new Error('checkpoint body digest mismatch')
     return checkpoint
   }
@@ -1274,12 +1495,9 @@ export class CloudflareRunStore {
   }
 
   async ensureRoutingSchema(): Promise<void> {
-    let ready = routingSchemaReady.get(this.index)
-    if (ready === undefined) {
-      ready = this.index.batch(this.routingSchemaStatements()).then(() => {})
-      routingSchemaReady.set(this.index, ready)
-      ready.catch(() => routingSchemaReady.delete(this.index))
-    }
-    await ready
+    if (routingSchemaReady.has(this.index)) return
+    // Concurrent first requests each run the idempotent batch themselves.
+    await this.index.batch(this.routingSchemaStatements())
+    routingSchemaReady.add(this.index)
   }
 }

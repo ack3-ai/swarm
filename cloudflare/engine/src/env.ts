@@ -38,6 +38,10 @@ export interface Env {
   VERSION_METADATA?: WorkerVersionMetadata
   ACK3_CODEX_AUTH_JSON: string | { get(): Promise<string> }
   ACK3_CODEX_WORKSPACE_ID: string
+  /** Optional "on": the engine renews the Codex login itself (src/codex-login-renewal.ts); needs ACK3_CODEX_LOGIN_KEY. */
+  ACK3_CODEX_LOGIN_RENEWAL?: string
+  /** 32 random bytes in base64 that encrypt the renewed Codex login in R2. */
+  ACK3_CODEX_LOGIN_KEY?: string | { get(): Promise<string> }
   CONTROL_API_TOKEN: string
   [binding: string]: unknown
 }

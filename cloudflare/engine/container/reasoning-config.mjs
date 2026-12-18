@@ -50,6 +50,117 @@ export function validClaudeAccounts(names) {
     && new Set(names).size === names.length && !names.slice(1).includes('CLAUDE_CODE_OAUTH_TOKEN')
 }
 
+/** An advisor policy (contracts.ts AdvisorPolicy), 1 to 20 answers per attempt and an effort other than none, on one of:
+ * - claude (the default when backend is absent): a claude-* model on subscription bindings other than CLAUDE_CODE_OAUTH_TOKEN;
+ * - dsh-chat-completions: any model behind an OpenAI-style chat-completions endpoint (DeepSeek, GLM, Kimi, ...), with its
+ *   provider, connection (https baseUrl, *_API_KEY binding, optional headersEnv and maxTokens) and an effort DSH accepts;
+ * - codex: a GPT model through `codex exec` on a Codex login binding named *_AUTH_JSON.
+ * Optionally only discovery research from wave fromWave (0 to 63) on, and only on lanes 1 to `lanes` (1 to 64). */
+export const ADVISOR_POLICY_KEYS = ['backend', 'provider', 'connection', 'model', 'credentialSource', 'fallbackCredentialSources',
+  'maxUses', 'reasoningEffort', 'fromWave', 'lanes']
+export const ADVISOR_BACKENDS = ['claude', 'dsh-chat-completions', 'codex']
+const ADVISOR_CONNECTION_KEYS = ['baseUrl', 'apiKeyEnv', 'headersEnv', 'maxTokens']
+
+function validAdvisorConnection(connection) {
+  if (connection === null || typeof connection !== 'object' || Array.isArray(connection)
+    || !Object.keys(connection).every(key => ADVISOR_CONNECTION_KEYS.includes(key))
+    || typeof connection.baseUrl !== 'string' || !/^[A-Z][A-Z0-9_]{0,119}_API_KEY$/.test(connection.apiKeyEnv ?? '')
+    || (connection.maxTokens !== undefined
+      && !(Number.isSafeInteger(connection.maxTokens) && connection.maxTokens >= 1024 && connection.maxTokens <= 256000))) return false
+  try {
+    const endpoint = new URL(connection.baseUrl)
+    if (endpoint.protocol !== 'https:' || endpoint.username || endpoint.password || endpoint.search || endpoint.hash) return false
+    modelHeaderCredentialNames(connection)
+  } catch { return false }
+  return true
+}
+
+export function validAdvisorPolicy(policy) {
+  return advisorPolicyIssue(policy) === undefined
+}
+
+const wholeNumber = (value, min, max) => Number.isSafeInteger(value) && value >= min && value <= max
+
+/** The first rule an advisor policy breaks, in words, or undefined when the policy is valid. */
+export function advisorPolicyIssue(policy) {
+  if (policy === null || typeof policy !== 'object' || Array.isArray(policy)) return 'advisor must be an object'
+  const unknown = Object.keys(policy).filter(key => !ADVISOR_POLICY_KEYS.includes(key))
+  if (unknown.length > 0) return `unknown key ${unknown.join(', ')} (allowed: ${ADVISOR_POLICY_KEYS.join(', ')})`
+  const backend = policy.backend ?? 'claude'
+  if (!ADVISOR_BACKENDS.includes(backend)) return `backend must be ${ADVISOR_BACKENDS.join(', ')} or left out (claude)`
+  if (!wholeNumber(policy.maxUses, 1, 20)) return 'maxUses must be a whole number from 1 to 20'
+  if (policy.fromWave !== undefined && !wholeNumber(policy.fromWave, 0, 63)) return 'fromWave must be a whole number from 0 to 63'
+  if (policy.lanes !== undefined && !wholeNumber(policy.lanes, 1, 64)) return 'lanes must be a whole number from 1 to 64'
+  if (typeof policy.model !== 'string') return 'model is required'
+  if (backend === 'claude') {
+    if (policy.provider !== undefined || policy.connection !== undefined) return 'a Claude advisor takes no provider or connection'
+    if (!/^claude-[a-z0-9.-]{1,60}$/.test(policy.model)) return 'a Claude advisor needs a claude-* model'
+    if (typeof policy.credentialSource !== 'string' || !/^CLAUDE_[A-Z0-9_]*OAUTH_TOKEN$/.test(policy.credentialSource)) {
+      return 'a Claude advisor needs a CLAUDE_*OAUTH_TOKEN credentialSource'
+    }
+    if (policy.credentialSource === 'CLAUDE_CODE_OAUTH_TOKEN') return 'credentialSource must not be CLAUDE_CODE_OAUTH_TOKEN'
+    if (policy.fallbackCredentialSources !== undefined && !(Array.isArray(policy.fallbackCredentialSources)
+      && validClaudeAccounts([policy.credentialSource, ...policy.fallbackCredentialSources]))) {
+      return 'fallbackCredentialSources must be 1 to 7 other CLAUDE_*OAUTH_TOKEN bindings, as for Claude pools'
+    }
+    if (!['low', 'medium', 'high', 'max'].includes(policy.reasoningEffort)) return 'reasoningEffort must be low, medium, high or max'
+    return undefined
+  }
+  if (backend === 'dsh-chat-completions') {
+    if (policy.credentialSource !== undefined || policy.fallbackCredentialSources !== undefined) {
+      return 'a dsh-chat-completions advisor takes its key from connection.apiKeyEnv, not credentialSource'
+    }
+    if (typeof policy.provider !== 'string' || !/^[a-z][a-z0-9-]{0,63}$/.test(policy.provider)) return 'provider is required (lowercase name)'
+    if (!/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(policy.model)) return 'model is not a valid model name'
+    if (!['low', 'high', 'max'].includes(policy.reasoningEffort)) return 'reasoningEffort must be low, high or max'
+    if (!validAdvisorConnection(policy.connection)) {
+      return 'connection needs baseUrl (https, no credentials, query or fragment), apiKeyEnv (*_API_KEY), optional headersEnv '
+        + 'and maxTokens 1024 to 256000'
+    }
+    return undefined
+  }
+  if (policy.provider !== undefined || policy.connection !== undefined || policy.fallbackCredentialSources !== undefined) {
+    return 'a codex advisor takes no provider, connection or fallbackCredentialSources'
+  }
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(policy.model)) return 'model is not a valid model name'
+  if (typeof policy.credentialSource !== 'string' || !/^[A-Z][A-Z0-9_]{0,119}_AUTH_JSON$/.test(policy.credentialSource)) {
+    return 'a codex advisor needs a *_AUTH_JSON credentialSource'
+  }
+  if (!['low', 'medium', 'high', 'max'].includes(policy.reasoningEffort)) return 'reasoningEffort must be low, medium, high or max'
+  return undefined
+}
+
+/** The bindings an advisor reads, in use order: Claude accounts; a DSH key and its header keys; a Codex login. */
+export function advisorCredentialBindings(policy) {
+  if (policy === undefined || policy === null) return []
+  const backend = policy.backend ?? 'claude'
+  if (backend === 'dsh-chat-completions') return [policy.connection.apiKeyEnv, ...modelHeaderCredentialNames(policy.connection)]
+  if (backend === 'codex') return [policy.credentialSource]
+  return [policy.credentialSource, ...(policy.fallbackCredentialSources ?? [])]
+}
+
+/** Whether a binding's value fits its advisor backend: a Claude OAuth token, a non-empty key, or a Codex login with an account ID. */
+export function validAdvisorCredential(policy, name, value) {
+  if (typeof value !== 'string' || value.trim() === '') return false
+  const backend = policy?.backend ?? 'claude'
+  if (backend === 'claude') return value.startsWith('sk-ant-oat')
+  if (backend === 'codex' && name === policy.credentialSource) return codexLoginAccountId(value) !== null
+  return true
+}
+
+/** The ChatGPT account ID of a Codex login (auth.json), or null. */
+export function codexLoginAccountId(auth) {
+  try {
+    const value = JSON.parse(auth).tokens?.account_id
+    return typeof value === 'string' && /^[a-f0-9-]{36}$/i.test(value) ? value : null
+  } catch { return null }
+}
+
+/** Whether a discovery research task of that wave and lane gets its pool's advisor (fromWave and lanes). */
+export function advisorAppliesToResearch(policy, wave, lane) {
+  return (policy.fromWave === undefined || wave >= policy.fromWave) && (policy.lanes === undefined || lane <= policy.lanes)
+}
+
 export function modelHeaderCredentialNames(connection) {
   const headers = connection?.headersEnv
   if (headers === undefined) return []

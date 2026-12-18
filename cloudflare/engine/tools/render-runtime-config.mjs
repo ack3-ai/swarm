@@ -12,6 +12,10 @@ const buildCommit = process.env.ACK3_BUILD_COMMIT_SHA ?? ''
 if (!/^[0-9a-f-]{16,64}$/i.test(databaseId)) throw new Error('ACK3_D1_DATABASE_ID is required')
 // Optional: without a Codex login the runtime has no Codex binding and refuses Codex pools.
 if (workspaceId !== '' && !/^[A-Za-z0-9_-]{3,128}$/.test(workspaceId)) throw new Error('ACK3_CODEX_WORKSPACE_ID is invalid')
+// Optional: the engine renews the Codex login itself (needs the swarm-codex-login-key secret in the store).
+const loginRenewal = process.env.ACK3_CODEX_LOGIN_RENEWAL ?? ''
+if (!['', 'on'].includes(loginRenewal)) throw new Error('ACK3_CODEX_LOGIN_RENEWAL must be "on" or unset')
+if (loginRenewal === 'on' && workspaceId === '') throw new Error('ACK3_CODEX_LOGIN_RENEWAL needs a Codex login (ACK3_CODEX_WORKSPACE_ID)')
 if (!/^[0-9a-f]{32}$/i.test(accountId)) throw new Error('ACK3_CLOUDFLARE_ACCOUNT_ID is required')
 if (!/^[0-9a-f]{40}$/.test(buildCommit)) throw new Error('ACK3_BUILD_COMMIT_SHA is required')
 
@@ -45,12 +49,14 @@ config.vars = {
   ENGINE_ROLE: 'runtime',
   ACK3_CLOUDFLARE_ACCOUNT_ID: accountId,
   RUNTIME_RELEASE_JSON: JSON.stringify(declaration),
+  ...(loginRenewal === 'on' ? { ACK3_CODEX_LOGIN_RENEWAL: 'on' } : {}),
 }
 config.define = { __ACK3_RUNTIME_BUILD_COMMIT_SHA__: JSON.stringify(buildCommit) }
 const secretsStoreId = process.env.ACK3_SECRETS_STORE_ID
 if (!/^[0-9a-f]{32}$/i.test(secretsStoreId ?? '')) throw new Error('ACK3_SECRETS_STORE_ID is required')
 const engineBindings = [
   ...(workspaceId === '' ? [] : [['ACK3_CODEX_AUTH_JSON', 'swarm-codex-auth-json']]),
+  ...(loginRenewal === 'on' ? [['ACK3_CODEX_LOGIN_KEY', 'swarm-codex-login-key']] : []),
   ['EXA_API_KEY', 'swarm-exa-api-key'],
   ['CLOUDFLARE_OBSERVABILITY_TOKEN', 'swarm-cloudflare-observability-token'],
 ]

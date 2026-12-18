@@ -74,6 +74,8 @@ export async function readDashboardDefinition(packages: Pick<R2Bucket, 'get'>, r
     target: historical.target, limits: historical.limits,
     maxDiscoveryWaves: historical.discoverySafetyCeiling,
     stopOnSaturation: historical.stopOnSaturation ?? true,
+    discoveryLimitAction: historical.discoveryLimitAction ?? 'close',
+    poolWaits: historical.poolWaits ?? [],
     stagePrompts: historical.stagePrompts ?? null,
     scope: historical.policy.scope ?? null,
     ...(historical.prompts.pocReview === undefined ? {} : { keepPocs: true }),
@@ -82,6 +84,14 @@ export async function readDashboardDefinition(packages: Pick<R2Bucket, 'get'>, r
     forceSearchStages: historical.forceSearchStages ?? null,
     environment: environment ?? null,
     pools: historical.pools,
+    // The main prompt texts by digest, in the same shape as a pool's below (benchmark export).
+    promptDigest: await sha256({ stagePrompts: historical.stagePrompts ?? null, prompts: historical.prompts ?? null }),
+    // Pools with their own prompt texts, by digest; present only in releases that seal them.
+    ...(record(historical.poolPrompts) ? { poolPrompts: await Promise.all(Object.entries(historical.poolPrompts)
+      .map(async ([pool, overrides]) => ({ pool, digest: await sha256(overrides) }))) } : {}),
+    // Lens IDs in priority order; present only in releases that seal lenses.
+    ...(Array.isArray(historical.lenses) ? { lenses: historical.lenses.flatMap(lens =>
+      record(lens) && typeof lens.id === 'string' ? [lens.id] : []) } : {}),
     revisions: [...references].map(([releaseDigest, definitionDigest]) => ({ releaseDigest, definitionDigest,
       active: releaseDigest === run.releaseDigest })),
     stages: historical.stages.map(stage => ({ id: stage.id, kind: stage.kind,

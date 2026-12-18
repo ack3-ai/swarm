@@ -109,6 +109,20 @@ describe('immutable runtime release routing', () => {
     })).toEqual(release)
   })
 
+  it('reports a pinned version only through the explicit, logged hotfix binding', () => {
+    const metadata = { id: '00000000-0000-4000-8000-000000000001', tag: 'hotfix', timestamp: '2026-12-16T00:00:00.000Z' }
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      expect(localRuntimeRelease({ RUNTIME_RELEASE_JSON: JSON.stringify(declaration), VERSION_METADATA: metadata,
+        ACK3_HOTFIX_REPORTED_VERSION_ID: release.workerVersionId })).toEqual(release)
+      expect(String(warn.mock.calls[0]?.[0])).toContain(metadata.id)
+      expect(localRuntimeRelease({ RUNTIME_RELEASE_JSON: JSON.stringify(declaration), VERSION_METADATA: metadata,
+        ACK3_HOTFIX_REPORTED_VERSION_ID: '' }).workerVersionId).toBe(metadata.id)
+      expect(() => localRuntimeRelease({ RUNTIME_RELEASE_JSON: JSON.stringify(declaration), VERSION_METADATA: metadata,
+        ACK3_HOTFIX_REPORTED_VERSION_ID: 'not-a-version' })).toThrow('hotfix reported version is invalid')
+    } finally { warn.mockRestore() }
+  })
+
   it('compares runtime identity by fields rather than JSON key order', () => {
     const reordered = {
       workerVersionId: release.workerVersionId,

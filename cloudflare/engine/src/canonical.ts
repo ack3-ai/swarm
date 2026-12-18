@@ -27,6 +27,16 @@ export function canonicalJson(value: unknown): string {
   return plain ?? JSON.stringify(normalized(value))
 }
 
+/** Equal canonical JSON. Plain data is compared by streamed digests, so comparing a large
+ * fork's imported records never builds their full canonical text twice. */
+export function sameCanonicalJson(left: unknown, right: unknown): boolean {
+  if (left !== null && typeof left === 'object' && right !== null && typeof right === 'object') {
+    const leftDigest = plainCanonicalJsonDigest(left), rightDigest = leftDigest === null ? null : plainCanonicalJsonDigest(right)
+    if (leftDigest !== null && rightDigest !== null) return leftDigest === rightDigest
+  }
+  return canonicalJson(left) === canonicalJson(right)
+}
+
 export async function sha256(value: unknown): Promise<string> {
   const plain = value !== undefined && typeof value !== 'string' ? plainCanonicalJsonDigest(value) : null
   if (plain !== null) return plain

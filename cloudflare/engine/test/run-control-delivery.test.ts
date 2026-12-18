@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
 import { afterEach, expect, it, vi } from 'vitest'
 import { canonicalJson, sha256 } from '../src/canonical.js'
-import { CloudflareRunStore, stateWriter } from '../src/cloudflare-storage.js'
+import { CloudflareRunStore, coordinatorStateLimitBytes, stateWriter } from '../src/cloudflare-storage.js'
 import { ExecutionAuthorityStore } from '../src/execution-authority.js'
 import { RunMachine } from '../src/machine.js'
 import { rootExecutionMachine, materializeRootExecution } from '../src/root-execution.js'
@@ -409,7 +409,7 @@ it('wires POST and the actual coordinator alarm through the pinned runtime route
   const code = stripTypeScriptTypes(source.slice(source.indexOf('export class ExperimentCoordinator'),
     source.indexOf('function sameCursor')).replace('export class', 'class'))
   const dependencies = { DurableObject: class { ctx = { storage: f.durable.storage }; env = env },
-    CloudflareRunStore, RunControlDelivery, runControlResponse, deliverRunControl,
+    CloudflareRunStore, coordinatorStateLimitBytes, RunControlDelivery, runControlResponse, deliverRunControl,
     json: (value: unknown, status = 200) => Response.json(value, { status }) }
   const Coordinator = new Function(...Object.keys(dependencies), `${code}; return ExperimentCoordinator;`)(...Object.values(dependencies))
   const coordinator = new Coordinator()
@@ -624,9 +624,12 @@ it('loads the pinned audit once when forwarding a command, without reconstructin
   const env = { ...f.env, ENGINE_ROLE: 'front-door', RUNTIME_PINNED: { fetch },
     RUNTIME_CATALOG_JSON: canonicalJson({ schemaVersion: 1, latest: runtime.id,
       releases: { [runtime.id]: { ...declaration, binding: 'RUNTIME_PINNED' } } }) } as unknown as Env
-  const read = vi.spyOn(CloudflareRunStore.prototype, 'getState')
+  const full = vi.spyOn(CloudflareRunStore.prototype, 'getState')
+  const read = vi.spyOn(CloudflareRunStore.prototype, 'getStateSummaryIfPresent')
   expect(await deliverRunControl(f.marker, env)).toBe(false)
+  // Forwarding reads the state once, without its checkpoints.
   expect(read).toHaveBeenCalledExactlyOnceWith(f.state.runId)
+  expect(full).not.toHaveBeenCalled()
   expect(fetch).toHaveBeenCalledOnce()
   expect((await f.journal.get(f.command.id))!.status).toBe('accepted')
 })
@@ -650,7 +653,7 @@ async function launchCoordinatorFixture() {
   const code = stripTypeScriptTypes(source.slice(source.indexOf('export class ExperimentCoordinator'),
     source.indexOf('function sameCursor')).replace('export class', 'class'))
   const dependencies = { DurableObject: class { ctx = { storage, id: { toString: () => 'coordinator' } }; env = f.env },
-    CloudflareRunStore, RunControlDelivery, registerDelivery, canonicalJson, sha256, deliverRunControl, RunCommandConflict, dispatchAuditWorkflow: dispatch, reconcileAuditStartup }
+    CloudflareRunStore, coordinatorStateLimitBytes, RunControlDelivery, registerDelivery, canonicalJson, sha256, deliverRunControl, RunCommandConflict, dispatchAuditWorkflow: dispatch, reconcileAuditStartup }
   const Coordinator = new Function(...Object.keys(dependencies), `${code}; return ExperimentCoordinator;`)(...Object.values(dependencies))
   const coordinator = new Coordinator()
   const identity = { runId: f.state.runId }
@@ -713,4 +716,83 @@ it('settles a proven route collision as an observable refusal without retrying o
   expect(f.durable.pending()).toBe(0)
   await expect(f.coordinator.reservationFor(f.state.runId, f.identity)).rejects.toThrow('run already exists with different routing')
   expect((await f.store.getState(f.state.runId)).artifacts).toEqual(f.state.artifacts)
+})
+
+it('sets aside a delivery whose attempts keep dying mid-delivery, and keeps a slow one', async () => {
+  const { setAsidePrefix, controlDeliveryMaxAbruptFailures } = await import('../src/run-control-delivery.js')
+  type Launch = { kind: 'launch', auditId: string, requestDigest: string }
+  const stuck: Launch = { kind: 'launch', auditId: 'stuck-audit', requestDigest: 'a'.repeat(64) }
+  const slow: Launch = { kind: 'launch', auditId: 'slow-audit', requestDigest: 'b'.repeat(64) }
+  const durable = durableStorage()
+  const delivery = new RunControlDelivery<Launch>(durable.storage)
+  await delivery.register(stuck); await delivery.register(slow)
+  // An isolate reset never returns from the delivery: model it as a promise
+  // that never settles for the stuck marker, while the slow one returns unsettled.
+  const deliver = (m: Launch) => m.auditId === 'stuck-audit' ? new Promise<boolean>(() => {}) : Promise.resolve(false)
+  for (let attempt = 0; attempt < controlDeliveryMaxAbruptFailures; attempt += 1) {
+    durable.consumeAlarm()
+    void delivery.alarm(deliver)
+    await vi.waitFor(() => expect(durable.scheduled()).not.toBeNull())
+    await new Promise(resolve => setTimeout(resolve, 0))
+  }
+  expect(durable.pending()).toBe(2)
+  const seen: string[] = []
+  durable.consumeAlarm()
+  await delivery.alarm(async m => { seen.push(m.auditId); return m.auditId === 'slow-audit' })
+  expect(seen).toEqual(['slow-audit'])
+  expect(durable.pending()).toBe(0)
+  expect(durable.scheduled()).toBeNull()
+  const setAside = await durable.storage.transaction(tx => tx.get(`${setAsidePrefix}run-control-delivery:stuck-audit:launch:${'a'.repeat(64)}`))
+  expect(setAside).toMatchObject({ marker: stuck, abruptFailures: controlDeliveryMaxAbruptFailures })
+})
+
+it('sets aside a delivery that keeps failing with the same error for an hour, and keeps one whose error changes', async () => {
+  const { setAsidePrefix, controlDeliveryMaxSameErrors, controlDeliverySameErrorWindowMs } = await import('../src/run-control-delivery.js')
+  type Launch = { kind: 'launch', auditId: string, requestDigest: string }
+  const pinned: Launch = { kind: 'launch', auditId: 'pinned-audit', requestDigest: 'c'.repeat(64) }
+  const changing: Launch = { kind: 'launch', auditId: 'changing-audit', requestDigest: 'd'.repeat(64) }
+  const durable = durableStorage()
+  const delivery = new RunControlDelivery<Launch>(durable.storage)
+  await delivery.register(pinned); await delivery.register(changing)
+  vi.useFakeTimers({ toFake: ['Date'] })
+  const logs = vi.spyOn(console, 'log').mockImplementation(() => {})
+  try {
+    const start = Date.parse('2026-12-01T00:00:00Z')
+    const attempts = controlDeliveryMaxSameErrors + 5
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      // Spread the failures over a little more than the window.
+      vi.setSystemTime(start + Math.ceil(attempt * (controlDeliverySameErrorWindowMs + 60_000) / (attempts - 1)))
+      durable.consumeAlarm()
+      await delivery.alarm(async m => {
+        throw new Error(m.auditId === 'pinned-audit' ? 'run is pinned to a retired runtime version' : `transient ${attempt}`)
+      })
+    }
+    // Each new error is logged once, so a stuck delivery shows why while it is retried.
+    const failed = logs.mock.calls.map(call => JSON.parse(String(call[0]))).filter(line => line.kind === 'run-control-delivery-failed')
+    expect(failed.filter(line => line.key.includes('pinned-audit'))).toEqual([{ schemaVersion: 1, kind: 'run-control-delivery-failed',
+      key: `run-control-delivery:pinned-audit:launch:${'c'.repeat(64)}`, error: 'Error: run is pinned to a retired runtime version' }])
+    expect(failed.filter(line => line.key.includes('changing-audit'))).toHaveLength(attempts)
+  } finally { vi.useRealTimers(); logs.mockRestore() }
+  expect(durable.pending()).toBe(1)
+  const setAside = await durable.storage.transaction(tx => tx.get(`${setAsidePrefix}run-control-delivery:pinned-audit:launch:${'c'.repeat(64)}`))
+  expect(setAside).toMatchObject({ marker: pinned, error: 'Error: run is pinned to a retired runtime version' })
+  expect((setAside as { sameErrorFailures: number }).sameErrorFailures).toBeGreaterThanOrEqual(controlDeliveryMaxSameErrors)
+  // A normal return clears the count, so the remaining delivery still settles.
+  durable.consumeAlarm()
+  await delivery.alarm(async () => true)
+  expect(durable.pending()).toBe(0)
+})
+
+it('does not set aside a same-error delivery that has failed for less than the window', async () => {
+  const { controlDeliveryMaxSameErrors } = await import('../src/run-control-delivery.js')
+  type Launch = { kind: 'launch', auditId: string, requestDigest: string }
+  const marker: Launch = { kind: 'launch', auditId: 'quick-audit', requestDigest: 'e'.repeat(64) }
+  const durable = durableStorage()
+  const delivery = new RunControlDelivery<Launch>(durable.storage)
+  await delivery.register(marker)
+  for (let attempt = 0; attempt < controlDeliveryMaxSameErrors * 2; attempt += 1) {
+    durable.consumeAlarm()
+    await delivery.alarm(async () => { throw new Error('still reconciling') })
+  }
+  expect(durable.pending()).toBe(1)
 })

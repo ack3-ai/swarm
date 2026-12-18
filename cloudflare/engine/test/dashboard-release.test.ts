@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { canonicalJson, sha256 } from '../src/canonical.js'
 import { readDashboardDefinition } from '../src/dashboard-release.js'
+import { sealedContainerMemoryMiB } from '../src/dashboard-operations.js'
 import { sealReleasePackage } from '../src/release.js'
 import { audit0PackageBody } from './support/audit0-config.js'
 
@@ -28,6 +29,13 @@ describe('immutable dashboard release reader', () => {
     await expect(sealReleasePackage(test.body)).rejects.toThrow('unknown keys: retiredGuidance')
     expect(await readDashboardDefinition(test.packages, test.run)).toMatchObject({ stages: test.body.definition.stages })
     expect(test.packages.get).toHaveBeenCalledWith(`releases/sha256/${test.run.releaseDigest}.json`)
+  })
+
+  it('reads the sealed container size for the container cost estimate', async () => {
+    const plain = await fixture()
+    expect(sealedContainerMemoryMiB(await readDashboardDefinition(plain.packages, plain.run))).toBeUndefined()
+    const sized = await fixture(body => { (body.definition.target.runtime as any).container = { vcpu: 1, memoryMiB: 4096, diskMB: 6000 } })
+    expect(sealedContainerMemoryMiB(await readDashboardDefinition(sized.packages, sized.run))).toBe(4096)
   })
 
   it('projects each run from its exact immutable release instead of the current compiled topology', async () => {
@@ -93,6 +101,17 @@ describe('immutable dashboard release reader', () => {
       body.definition.prompts.scopeRules = 'Stay in scope.'
     })
     expect((await readDashboardDefinition(scoped.packages, scoped.run)).configuration?.scope).toBe('In scope: src/HelloVault.sol')
+    expect(result.configuration).not.toHaveProperty('poolPrompts')
+    const overrides = { stagePrompts: { discovery: 'Pool discovery text.' } }
+    const profiled = await fixture(body => { body.definition.poolPrompts = { [body.definition.pools[0]!.id]: overrides } })
+    expect((await readDashboardDefinition(profiled.packages, profiled.run)).configuration?.poolPrompts)
+      .toEqual([{ pool: profiled.body.definition.pools[0]!.id, digest: await sha256(overrides) }])
+    // The main prompt texts get a digest in the same shape as a pool's, for the benchmark export.
+    expect(result.configuration?.promptDigest).toBe(await sha256({
+      stagePrompts: test.body.definition.stagePrompts, prompts: test.body.definition.prompts }))
+    const reworded = await fixture(body => { body.definition.prompts.handoffClosing = 'Different closing text.' })
+    expect((await readDashboardDefinition(reworded.packages, reworded.run)).configuration?.promptDigest)
+      .not.toBe(result.configuration?.promptDigest)
     const stages = result.configuration!.stages as any[]
     for (const [index, stage] of test.body.definition.stages.entries()) {
       expect(stages[index].waves).toHaveLength(stage.waves.length)
@@ -105,6 +124,15 @@ describe('immutable dashboard release reader', () => {
       }
     }
     expect(stages.flatMap(stage => stage.waves).length).toBeGreaterThan(1)
+  })
+
+  it('lists the lens IDs in priority order only for releases with lenses', async () => {
+    const plain = await fixture()
+    expect((await readDashboardDefinition(plain.packages, plain.run)).configuration).not.toHaveProperty('lenses')
+    const dealt = await fixture(body => {
+      body.definition.lenses = [{ id: 'state-order', text: 'State order.' }, { id: 'edge-values', text: 'Edge values.' }]
+    })
+    expect((await readDashboardDefinition(dealt.packages, dealt.run)).configuration?.lenses).toEqual(['state-order', 'edge-values'])
   })
 
   it('rejects invalid bindings before storage and handles missing releases', async () => {

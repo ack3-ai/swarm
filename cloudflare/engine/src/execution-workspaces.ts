@@ -34,7 +34,8 @@ export async function recordedWorkspaceTasks(definition: ExperimentDefinition, s
     throw new Error('workspace ownership requires its verified fork seed')
   }
   if (seed !== undefined) assertStageForkSelection(seed, state)
-  const imported = new Set(seed === undefined ? [] : [...seed.artifacts, ...seed.rejectedAttempts].map(record => canonicalJson(record)))
+  // Digests, not canonical text: a fork imports megabytes of research records.
+  const imported = new Set(seed === undefined ? [] : await Promise.all([...seed.artifacts, ...seed.rejectedAttempts].map(record => sha256(record))))
   if (await sha256(definition) !== state.definitionDigest) throw new Error('workspace definition differs from the selected release')
   const currentConfiguration = canonicalJson(executionConfiguration(state))
   const assertCurrentConfiguration = (configuration: ExecutionConfiguration) => {
@@ -63,8 +64,8 @@ export async function recordedWorkspaceTasks(definition: ExperimentDefinition, s
     if (record.execution !== undefined) await assertExecutionWorkspace(record.execution, task)
     await append(task, configuration, { ...record, taskExecutionId: record.execution?.taskExecutionId, mutationOwner: record.execution?.mutationOwner }, active, evidenced)
   }
-  for (const record of state.artifacts) if (!imported.has(canonicalJson(record))) await add(record, false, true)
-  for (const record of state.rejectedAttempts) if (!imported.has(canonicalJson(record))) await add(record, false, true)
+  for (const record of state.artifacts) if (!imported.has(await sha256(record))) await add(record, false, true)
+  for (const record of state.rejectedAttempts) if (!imported.has(await sha256(record))) await add(record, false, true)
   for (const record of state.inFlightAgentAttempts ?? []) await add(record, true, false)
   // An admitted peer can be between attempts or waiting for its first provider
   // call. It still owns its lane even when no request is currently inFlight.
