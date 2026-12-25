@@ -9,8 +9,8 @@ file for your account, hostname and dashboard users, for example
 
 Prerequisites:
 
-- Terraform 1.15.x ([versions.tf](versions.tf) pins `~> 1.15.0`; newer releases are refused).
-  Download the newest 1.15 release from <https://releases.hashicorp.com/terraform/>.
+- Terraform 1.17.x ([versions.tf](versions.tf) pins `~> 1.17.0`; newer releases are refused).
+  Download the newest 1.17 release from <https://releases.hashicorp.com/terraform/>.
 - Node and pnpm from [package.json](../../package.json), with `pnpm install --frozen-lockfile`
   run at the repository root (the commands below use the repository's Wrangler).
 - A dedicated Cloudflare account with Workers Paid, R2 and Containers.
@@ -27,7 +27,7 @@ Prerequisites:
   This is the only token you create by hand (dashboard: Manage Account → Account API
   Tokens → Create Token → Create Custom Token). The state token is created from it with
   a command ([below](#state-and-credentials)), and Terraform creates the rest.
-- `jq`. For Codex pools, the Codex CLI (`npm install -g @openai/codex@0.165.0`, the
+- `jq`. For Codex pools, the Codex CLI (`npm install -g @openai/codex@0.179.0`, the
   version in the image) signed in with a dedicated ChatGPT account whose plan includes
   Codex; for a Claude token, the Claude Code CLI.
 - The service credentials listed [below](#state-and-credentials).

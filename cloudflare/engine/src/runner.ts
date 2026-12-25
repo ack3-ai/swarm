@@ -13,6 +13,7 @@ import { cleanupWorkspaceTasks, groupWorkspaceAllocations, selectedMutationOwner
 import { discoveryPoolIds } from './manifest-amendment.js'
 import type { ArtifactExecution, ExecutionConfiguration } from './contracts.js'
 import { admissionPaused } from './run-control-state.js'
+import { poolDropoutToPause, type PoolDropout } from './pool-dropouts.js'
 import type { RunStateWriteOptions } from './contracts.js'
 import { discoveryDeadline as discoveryDeadlineMs, type DiscoveryWaits } from './discovery-clock.js'
 import { isDiscoveryFrontierArtifact, isReconArtifact } from './recon.js'
@@ -643,33 +644,40 @@ function disposeAllocations(provider: AgentProvider, runId: string,
   })
 }
 
-/** Release the lane containers of discovery pools that used all their waves and have nothing in
- * flight, instead of keeping them running until discovery ends. Best effort: discovery's end
- * disposes every lane again, so a failure here is only logged. Returns the pools it handled. */
+/** Release the lane containers of discovery pools that have nothing in flight and either used all
+ * their waves or are paused, instead of keeping them running until discovery ends. A paused pool's
+ * next wave, after `continue`, starts on fresh containers: its lanes build on accepted research, as
+ * a retry does. Best effort: discovery's end disposes every lane again, so a failure here is only
+ * logged. Returns the pools it handled. */
 async function disposeFinishedPoolLanes(provider: AgentProvider, state: RunState, stage: StageDefinition,
   definition: ExperimentDefinition, released: ReadonlySet<string>, seed?: StageForkSeed, owned?: OwnedWorkspaceResolver): Promise<string[]> {
   const scheduler = state.discoveryScheduler
   if (provider.disposeWorkspace === undefined || scheduler === undefined) return []
-  const finished = scheduler.pools.filter(pool => !released.has(pool.poolId)
-    && pool.nextWaveIndex >= discoveryPoolWaveCount(stage, pool.poolId)
-    && !scheduler.admissions.some(admission => admission.poolId === pool.poolId)).map(pool => pool.poolId)
-  if (finished.length === 0) return []
+  const idle = scheduler.pools.filter(pool => !released.has(pool.poolId)
+    && !scheduler.admissions.some(admission => admission.poolId === pool.poolId))
+  const finished = idle.filter(pool => pool.nextWaveIndex >= discoveryPoolWaveCount(stage, pool.poolId)).map(pool => pool.poolId)
+  const paused = idle.filter(pool => pool.nextWaveIndex > 0 && pool.nextWaveIndex < discoveryPoolWaveCount(stage, pool.poolId)
+    && admissionPaused(state, stage.id, stage.waves[pool.nextWaveIndex]!.tasks
+      .filter(task => configuredResearchTaskPoolId(task) === pool.poolId))).map(pool => pool.poolId)
+  const pools = [...finished, ...paused]
+  if (pools.length === 0) return []
   try {
     const recorded = await cleanupWorkspaceTasks(definition, state, seed, owned)
     const busy = new Set(recorded.filter(value => value.active || value.admitted).map(value => value.workspaceKey))
     const groups = (await groupWorkspaceAllocations(recorded.filter(value => value.stageId === stage.id
-      && value.task.workspaceMode === 'continuation' && finished.includes(configuredResearchTaskPoolId(value.task) ?? '')
+      && value.task.workspaceMode === 'continuation' && pools.includes(configuredResearchTaskPoolId(value.task) ?? '')
       && !busy.has(value.workspaceKey)), state.runId))
     const receipts = await Promise.allSettled(disposeAllocations(provider, state.runId, groups))
     console.log(canonicalJson({ schemaVersion: 1, kind: 'pool-lanes-released', runId: state.runId, pools: finished,
+      ...(paused.length === 0 ? {} : { pausedPools: paused }),
       workspaceKeys: groups.map(group => group.workspaceKey).toSorted(),
       deferred: receipts.flatMap((receipt, index) => receipt.status === 'fulfilled' && receipt.value?.status !== 'deferred'
         ? [] : [groups[index]!.workspaceKey]) }))
   } catch (error) {
-    console.log(canonicalJson({ schemaVersion: 1, kind: 'pool-lanes-release-failed', runId: state.runId, pools: finished,
+    console.log(canonicalJson({ schemaVersion: 1, kind: 'pool-lanes-release-failed', runId: state.runId, pools,
       error: error instanceof Error ? error.message.slice(0, 300) : 'unknown' }))
   }
-  return finished
+  return pools
 }
 
 async function disposeDiscoveryLanes(provider: AgentProvider, state: RunState, stage: StageDefinition,
@@ -900,6 +908,8 @@ export async function runIndependentDiscoveryTick(input: {
   artifactStore: ArtifactStore
   onStatePersist?: (state: RunState, options?: RunStateWriteOptions) => Promise<void>
   reconcileControls?: () => Promise<boolean | void>
+  /** Records a pause of the pool as an audit command; the next control reconciliation applies it. */
+  requestPoolPause?: (dropout: PoolDropout) => Promise<void>
 }): Promise<SealedCheckpoint | null> {
   const { definition, machine, provider, artifactStore } = input
   await machine.start()
@@ -977,6 +987,7 @@ export async function runIndependentDiscoveryTick(input: {
     void execution.then(poll => { ready.set(admission.poolId, poll) })
   }
 
+  const pauseRequested = new Set<string>()
   const admitRunnablePools = async (): Promise<void> => {
     if (admissionsClosed) {
       admissionsClosed = true
@@ -986,6 +997,15 @@ export async function runIndependentDiscoveryTick(input: {
     const scheduler = state.discoveryScheduler!
     for (const progress of scheduler.pools.filter(pool => activePools.has(pool.poolId))) {
       const admission = await mutate(async () => {
+        // Optional lanes that keep dropping out pause their pool before its next wave (pool-dropouts.ts),
+        // asked once per pool and wave in this tick.
+        const dropout = input.requestPoolPause === undefined ? null : poolDropoutToPause(machine.view(), stage, progress.poolId)
+        if (dropout !== null && !pauseRequested.has(`${dropout.poolId}:${dropout.waveIndex}`)
+          && !admissionPaused(machine.view(), stage.id, stage.waves[dropout.waveIndex + 1]?.tasks
+            .filter(task => configuredResearchTaskPoolId(task) === progress.poolId) ?? [])) {
+          await input.requestPoolPause!(dropout)
+          pauseRequested.add(`${dropout.poolId}:${dropout.waveIndex}`)
+        }
         if (await input.reconcileControls?.() === false || machine.view().status !== 'running') {
           controlsBlocked = true; admissionsClosed = true
           return undefined
@@ -1284,6 +1304,7 @@ export async function advanceExperimentOneWave(input: {
   onCheckpoint?: (checkpoint: SealedCheckpoint) => Promise<void>
   onWaveAdmission?: (state: RunState, options?: RunStateWriteOptions) => Promise<void>
   reconcileControls?: () => Promise<boolean | void>
+  requestPoolPause?: (dropout: PoolDropout) => Promise<void>
 }): Promise<boolean> {
   const before = input.machine.view()
   if (!['created', 'running'].includes(before.status)) return false
@@ -1301,6 +1322,7 @@ export async function advanceExperimentOneWave(input: {
       ...(input.loadOwnedWorkspaces === undefined ? {} : { loadOwnedWorkspaces: input.loadOwnedWorkspaces }),
       ...(input.onWaveAdmission === undefined ? {} : { onStatePersist: input.onWaveAdmission }),
       ...(input.reconcileControls === undefined ? {} : { reconcileControls: input.reconcileControls }),
+      ...(input.requestPoolPause === undefined ? {} : { requestPoolPause: input.requestPoolPause }),
     })
     if (checkpoint !== null) await input.onCheckpoint?.(checkpoint)
     return checkpoint !== null

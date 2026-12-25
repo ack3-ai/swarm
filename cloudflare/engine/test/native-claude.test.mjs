@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createRequire } from 'node:module'
 import { pathToFileURL } from 'node:url'
-import { claudeOptions, continuationPrompt, runClaude } from '../container/claude-runner.mjs'
+import { claudeOptions, continuationPrompt, fullOutputModels, runClaude } from '../container/claude-runner.mjs'
 import { subscriptionWaits } from '../container/subscription-limits.mjs'
 import { claudeUsage } from '../container/claude-usage.mjs'
 import { claudeNativeSearchEvidence } from '../container/native-search-evidence.mjs'
@@ -46,8 +46,9 @@ test('Claude uses only the configured subscription and native session, without l
   assert.throws(() => claudeOptions({ ...request, subagents: { mode: 'native' } }, env), /subagents/)
 })
 
-test('Fable 5.1 and Opus 5.5 allow 128K output without accepting ambient Claude overrides', () => {
-  for (const model of ['claude-fable-5-1', 'claude-opus-5-5', request.model]) {
+test('listed Fable and Opus models allow 128K output without accepting ambient Claude overrides', () => {
+  assert.ok(fullOutputModels.includes('claude-opus-5-6') && fullOutputModels.includes('claude-fable-5-2'))
+  for (const model of [...fullOutputModels, request.model]) {
     for (const continuationMode of ['new', 'resume']) {
       const options = claudeOptions({ ...request, model, continuationMode, sessionId: 'retained-session' },
         { ...env, CLAUDE_CODE_MAX_OUTPUT_TOKENS: '64000' })
@@ -258,7 +259,7 @@ test('Claude query accounting retains known usage when a later query has no usag
 const require = createRequire(new URL('../container/harness/package.json', import.meta.url))
 let sdk
 try { sdk = await import(pathToFileURL(require.resolve('@anthropic-ai/claude-agent-sdk')).href) } catch {}
-for (const model of [request.model, 'claude-fable-5-1', 'claude-opus-5-5']) {
+for (const model of [request.model, ...fullOutputModels]) {
   test(`installed official SDK passes ${model} output allowance and resumes through its transport (no network)`, { skip: !sdk }, async () => {
     const dir = await mkdtemp(join(tmpdir(), 'swarm-claude-sdk-'))
     try {

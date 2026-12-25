@@ -98,7 +98,7 @@ prices DSH calls; without it they count as zero toward `maxCostUsd` and are mark
 A call whose cache samples are incomplete is priced from the counts it has, with input
 not known to be a cache read priced as uncached, and stays marked as an estimate.
 Claude pools use `credentialSource: "CLAUDE_CODE_OAUTH_TOKEN"` (a secret binding),
-`model` (a model ID supported by that account, such as `claude-sonnet-5-5`), and `reasoningEffort`; omit
+`model` (a model ID supported by that account, such as `claude-sonnet-5-6`), and `reasoningEffort`; omit
 `provider`, `connection` and `thinking`. `release:export` does not check model IDs.
 Optional `fallbackCredentialSources` adds more Claude accounts to the pool
 ([Claude account rotation](#claude-account-rotation)).
@@ -125,6 +125,11 @@ Set `connection.usageWindowWait: true` for a provider whose 429 responses with
 `Retry-After` mark a usage window that resets: the agent waits for the window instead
 of failing, and the wait extends the discovery deadline. Spend caps and exhausted
 credits send no `Retry-After` and still fail.
+Set `connection.promptCacheKey: true` for a provider or gateway that spreads requests over
+several servers and accepts the OpenAI field `prompt_cache_key`: each agent session then sends
+its session ID, so its steps can return to the server that already holds the cached prompt.
+Without it, long sessions may pay the full input price again for text they sent before.
+Leave it out for an endpoint that rejects unknown request fields.
 
 Assign pool IDs to later stages:
 
@@ -444,7 +449,8 @@ zero (`first`) and for later waves (`cycle`, repeated in order). Each entry has 
 `role` label, shown only on the dashboard, and optionally
 `buildsOn: "previous-wave/research-N"`. That lane then receives lane N's accepted
 research from the previous wave as peer evidence. Wave zero cannot build on a
-previous wave.
+previous wave. With [lenses](#lenses), `"lens": true` on a later-wave entry gives
+that lane a lens even though it builds on a peer.
 
 In this three-lane example, lanes 2 and 3 build on lane 1's previous wave:
 
@@ -515,7 +521,16 @@ on its dashboard card; the run configuration lists the lens IDs.
 
 **Builders skip the deal.** A lane whose [research plan](#research-plan) entry has
 `buildsOn: "previous-wave/research-N"` deepens a peer's work: it gets no lens and
-uses none up. Only lanes that build on nothing take lenses.
+uses none up. Only lanes that build on nothing take lenses, unless the entry also
+sets `"lens": true`. Such a lane keeps its peer evidence and takes the next lens in
+the deal like a lane that builds on nothing, so it looks at the earlier work from a
+new angle:
+
+```json
+{ "role": "builder", "buildsOn": "previous-wave/research-1", "lens": true }
+```
+
+The flag belongs to one entry, so lanes with and without a lens can share a wave.
 
 **Per pool.** `"lenses": false` on a model pool keeps that pool's prompts as they are
 without lenses, and its lanes skip the deal: a control group within the same audit.
@@ -788,6 +803,18 @@ The next launch then waits 1, 2, 5, 15, then 30 minutes. A task waits at most tw
 hours in total; after that, these failures count as attempts again, so a lasting
 outage still ends the run. Quota limits keep their own handling (see Budget), and
 optional lanes still drop out as unavailable instead of waiting.
+
+An optional lane (`required: false`) that uses all its attempts gives up that wave
+instead of failing the audit; its pool goes on. When drop-outs repeat, the pool is
+paused before its next wave: two or more of its lanes dropped out of one wave, or one
+lane dropped out of two waves in a row. The engine sends the pause itself, as an
+ordinary `pause` command with the pool scope and ID `dropout-pause-wN-POOL`, so
+`controls` and the dashboard show it with its reason. Check the pool's provider, then
+send `continue` with the same scope, or close discovery
+([audit controls](audit-controls.md)). Drop-outs a fork inherited from its source do
+not count. While a pool is paused with nothing in flight, its lane containers are
+released, as for a pool that finished its waves; after `continue` its lanes start on
+fresh containers and build on the accepted research.
 
 During a wait the dashboard shows the task as rejected with "Provider backoff until
 …". The rejected attempt in the run state, and `recentRejections` in the status

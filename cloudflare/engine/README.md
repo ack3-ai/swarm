@@ -56,7 +56,7 @@ You need:
 - an Exa API key (needed even with search off), and a login or key for each model
   provider your audits use: Codex (a ChatGPT login whose plan includes Codex), Claude
   (a subscription token) or a DSH provider API key;
-- Node and pnpm ([package.json](../../package.json)), Terraform 1.15.x, Docker with
+- Node and pnpm ([package.json](../../package.json)), Terraform 1.17.x, Docker with
   buildx, Git, `jq` and `zstd`.
 
 Before you audit private code, know what stays: R2 lock rules keep uploaded target
@@ -214,7 +214,7 @@ an unused slot instead, and raise `runtime_slot_count` in Terraform if none is f
 
 A Codex login is needed only for audits with Codex pools. Without `ACK3_CODEX_WORKSPACE_ID`,
 the runtime has no Codex binding and refuses Codex pools at start. To add one, install
-the Codex CLI (`npm install -g @openai/codex@0.165.0`, the version in the image) and run
+the Codex CLI (`npm install -g @openai/codex@0.179.0`, the version in the image) and run
 `codex login` (ChatGPT sign-in with a plan that includes Codex, no API key) with a
 dedicated account, and keep the resulting `~/.codex/auth.json` private. Store it as
 `swarm-codex-auth-json` with `codex_login = true` in
@@ -242,7 +242,7 @@ holding 32 random bytes in base64 (`openssl rand -base64 32`). Then:
   inside a container cannot read or replace the refresh token.
 - When the login is 6 days past its last refresh, or its access token has less than a day
   left, the runtime that next starts a Codex task renews it with OpenAI's login service, the
-  way Codex CLI 0.165.0 does. One runtime renews at a time.
+  way Codex CLI 0.179.0 does. One runtime renews at a time.
 - The renewed login must name the same account as before. It is stored encrypted with that key in R2
   at `codex-login/<binding>/current.json`, and is logged as `codex-login-renewed`.
 - A newly uploaded login replaces the renewed one.
@@ -534,10 +534,11 @@ and, from `cloudflare/engine`, run
 `node --test test/native-claude.test.mjs test/subscription-limits.test.mjs`
 for Claude/Codex subscription boundaries.
 
-The image pins DSH 0.2.1-rc.2 and pi-ai 1.3.0. Its
-[dependency patch](container/harness/patch-dsh-pi.mjs) preserves structured HTTP
-status and provider retry delays and distinguishes reported usage from initialized
-zero counters. Docker applies it after installation and checks exact source
+The image pins DSH 0.3.0-rc.4 and pi-ai 1.10.0 (Node 24.22.3 or later). DSH
+classifies provider failures by HTTP status and Retry-After itself; the
+[dependency patch](container/harness/patch-dsh-pi.mjs) distinguishes reported usage
+from initialized zero counters and lets a resetting provider window wait without
+using up the ordinary retries. Docker applies it after installation and checks exact source
 digests. Apply the same patch to a separate local harness installation before
 running native fixtures: `node cloudflare/engine/container/harness/patch-dsh-pi.mjs /path/to/harness`.
 For prompt transport, run `tools/test-native-prompt-stdin.mjs` with the runner

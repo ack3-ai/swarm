@@ -54,17 +54,26 @@ for (const enabled of [true, false]) {
       } }
       const agent = { id: 'session-window-fixture', session }
       native.apply({
-        sessionProjections: { register(value) { projection = value }, stateOf: () => state },
+        // DSH 0.3 reads retry state through the handle that register() resolves to.
+        sessionProjections: { register(value) { projection = value; return Promise.resolve({ stateOf: () => state }) } },
         on(_event, handler) { recover = handler; return () => {} }, effect() {}, logger: console,
+        // DSH 0.3 skips recovery once the plugin's fiber has ended; this one stays live.
+        fiber: { uid: 'fixture-fiber' },
       })
       const policy = { mode: 'normal', maxRetries: 6, retryableCodes: ['RATE_LIMIT', 'SERVER'],
         initialDelayMs: 2500, maxDelayMs: 3600000, jitterRatio: 0 }
       async function failure(code, status, providerRetryAfterMs) {
+        let settled = false
         const pending = recover({ agent, turn: 0, step: 0, provider: 'fixture',
           retryPolicy: policy, signal: new AbortController().signal,
           failure: { code, status, ...(providerRetryAfterMs === undefined ? {} : { providerRetryAfterMs }) },
-        }, () => undefined)
-        t.mock.timers.tick(3600000)
+        }, () => undefined).finally(() => { settled = true })
+        // Recovery awaits its projection before it schedules the wait; drain those
+        // promise steps, then fire the mocked timer.
+        while (!settled) {
+          await new Promise(resolve => setImmediate(resolve))
+          t.mock.timers.tick(3600000)
+        }
         return pending
       }
       for (let i = 0; i < (enabled ? 7 : 6); i++) {

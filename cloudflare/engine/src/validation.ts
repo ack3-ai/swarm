@@ -168,7 +168,7 @@ function validateDefinitionShape(definition: ExperimentDefinition): void {
         `experiment.pools[${index}].advisor`)
     }
     if (pool.connection !== undefined) {
-      rejectUnknownKeys(pool.connection, ['baseUrl', 'apiKeyEnv', 'headersEnv', 'usageWindowWait', 'contextWindow', 'maxTokens', 'costRates'], `experiment.pools[${index}].connection`)
+      rejectUnknownKeys(pool.connection, ['baseUrl', 'apiKeyEnv', 'headersEnv', 'usageWindowWait', 'promptCacheKey', 'contextWindow', 'maxTokens', 'costRates'], `experiment.pools[${index}].connection`)
       if (pool.connection.costRates !== undefined) {
         rejectUnknownKeys(pool.connection.costRates,
           ['uncachedInputUsdPerMillion', 'cachedInputUsdPerMillion', 'outputUsdPerMillion'],
@@ -512,6 +512,8 @@ export function validateExperiment(definition: ExperimentDefinition): void {
       modelHeaderCredentialNames(pool.connection)
       requireValue(pool.connection.usageWindowWait === undefined || typeof pool.connection.usageWindowWait === 'boolean',
         `model pool ${pool.id} has invalid usageWindowWait`)
+      requireValue(pool.connection.promptCacheKey === undefined || typeof pool.connection.promptCacheKey === 'boolean',
+        `model pool ${pool.id} has invalid promptCacheKey`)
       for (const key of ['contextWindow', 'maxTokens'] as const) {
         const value = pool.connection[key]
         requireValue(value === undefined || (Number.isSafeInteger(value) && value > 0 && value <= 2_000_000),

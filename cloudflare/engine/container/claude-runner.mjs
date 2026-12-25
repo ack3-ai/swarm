@@ -3,6 +3,9 @@ import { pathToFileURL } from 'node:url'
 import { exaMcpUrl, exaSourceLabel, validateCoreReasoning } from './reasoning-config.mjs'
 import { claudeSubscriptionLimits } from './subscription-limits.mjs'
 
+/** Models that get their full 128K output allowance. */
+export const fullOutputModels = ['claude-fable-5-1', 'claude-fable-5-2', 'claude-opus-5-5', 'claude-opus-5-6']
+
 /** Use the native SDK loop and session store; Swarm owns scheduling only. */
 export function claudeOptions(request, environment) {
   validateCoreReasoning(request)
@@ -24,7 +27,7 @@ export function claudeOptions(request, environment) {
     env.BASH_DEFAULT_TIMEOUT_MS = String(Math.min(120_000, request.commandTimeoutMs))
   }
   // Use the full native response allowance for these models; other defaults stay native.
-  if (['claude-fable-5-1', 'claude-opus-5-5'].includes(request.model)) {
+  if (fullOutputModels.includes(request.model)) {
     env.CLAUDE_CODE_MAX_OUTPUT_TOKENS = '128000'
   }
   let mcpServers = {}

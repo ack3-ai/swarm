@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
 import { canonicalJson, sha256 } from '../src/canonical.js'
-import { canonicalJsonBytes, canonicalJsonDigest } from '../src/canonical-bytes.js'
+import { canonicalJsonBytes, canonicalJsonDigest, compareKeys } from '../src/canonical-bytes.js'
+import { compareText } from '../src/text-order.js'
 
 // The canonical form and digests before the one-pass writer, kept verbatim as the reference.
 function historicalNormalized(value: unknown): unknown {
@@ -124,6 +125,21 @@ function generate(next: () => number, depth: number): unknown {
 }
 
 describe('canonical JSON one-pass writer', () => {
+  it('orders keys exactly like the collator', () => {
+    const next = random(7), alphabet = 'aAbBzZ019_-. é'
+    const names = [...keys, 'taskId', 'taskID', 'taskIds', 'task', 'Task', 'sha256', 'sha1', 'a1', 'A1', 'a10', 'a2']
+    for (let i = 0; i < 400; i += 1) {
+      names.push(Array.from({ length: Math.floor(next() * 6) }, () => alphabet[Math.floor(next() * alphabet.length)]).join(''))
+    }
+    const differences: string[] = []
+    for (const left of names) {
+      for (const right of names) {
+        if (Math.sign(compareKeys(left, right)) !== Math.sign(compareText(left, right))) differences.push(`${left} | ${right}`)
+      }
+    }
+    expect(differences).toEqual([])
+  })
+
   it('matches the historical canonical text and digests on generated plain data', async () => {
     for (let seed = 1; seed <= 1500; seed += 1) {
       const value = generate(random(seed), 0)

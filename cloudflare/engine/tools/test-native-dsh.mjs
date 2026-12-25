@@ -99,20 +99,23 @@ async function runEndpoint(index) {
     }
     const tool = requests[1].body.messages.find(message => message.role === 'tool')
     if (index === 4) {
-      assert.match(tool?.content ?? '', /command|required|invalid/i)
-      const call = requests[1].body.messages.find(message => message.role === 'assistant').tool_calls[0]
-      assert.deepEqual(JSON.parse(call.function.arguments), {}, 'Malformed history must not poison the next request')
-    } else assert.ok(tool?.content.includes('native-tool-round-trip'))
-    assert.equal(tool.tool_call_id, 'read-fixture')
+      // Broken tool arguments are asked for again (INVALID_TOOL_ARGUMENTS is retryable): the retry carries no trace of them,
+      // both attempts' tokens are still counted, and the retry stays inside the same step.
+      assert.equal(tool, undefined, 'Malformed history must not poison the next request')
+      assert.deepEqual(requests[1].body.messages, requests[0].body.messages)
+    } else {
+      assert.ok(tool?.content.includes('native-tool-round-trip'))
+      assert.equal(tool.tool_call_id, 'read-fixture')
+    }
     if (index === 2) assert.equal(requests[1].body.messages.find(message => message.role === 'assistant').reasoning_content, 'fixture-reasoning')
-    else assert.equal(requests[1].body.messages.find(message => message.role === 'assistant').reasoning_content, '')
+    else if (index !== 4) assert.equal(requests[1].body.messages.find(message => message.role === 'assistant').reasoning_content, '')
     const usage = dshUsage(result.stdout)
     if (index === 6 || index === 7) {
       assert.equal(usage.usageComplete, false, 'Absent/partial wire usage must not settle synthetic zero counters')
       assert.equal(usage.cacheAccountingComplete, false)
     } else assert.deepEqual({ ...usage, actorId: 'redacted' }, { actorId: 'redacted', inputTokens: index === 5 ? 300 : 250, rawInputTokens: 300,
       cachedInputTokens: index === 5 ? 0 : 50, outputTokens: 15, usageComplete: true, cacheAccountingComplete: true,
-      providerHttpStatus: null, providerErrorCode: null })
+      providerHttpStatus: null, providerErrorCode: null, steps: index === 4 ? 1 : 2 })
     assert.ok(result.stdout.includes('fixture-complete'))
     console.log(`PASS endpoint ${index}: native CLI, model, credential, thinking, tool history and step usage`)
   } finally {
@@ -123,7 +126,7 @@ async function runEndpoint(index) {
 
 try {
   const cliPackage = JSON.parse(await readFile(join(moduleRoot, '@deepseek-ai/dsh/package.json')))
-  assert.equal(cliPackage.version, '0.2.1-rc.2')
+  assert.equal(cliPackage.version, '0.3.0-rc.4')
   await runEndpoint(1)
   await runEndpoint(2)
   await runEndpoint(3)

@@ -38,8 +38,8 @@ describe('audit0 protocol contracts', () => {
     expect(audit0Definition.stages.map(stage => stage.kind)).toEqual([
       'preflight', 'discovery', 'synthesis', 'coverage', 'negative-review', 'verification', 'reporting',
     ])
-    expect(audit0Definition.stages[1]!.waves).toHaveLength(16)
-    // The shared fixture keeps 16 waves so requests stay small; check every wave at the 64-wave maximum.
+    expect(audit0Definition.stages[1]!.waves).toHaveLength(9)
+    // The shared fixture keeps few waves so requests stay small; check every wave at the 64-wave maximum.
     const maximum = compileExperimentConfig({ ...document, maxDiscoveryWaves: 64 }).definition
     validateExperiment(maximum)
     const discovery = maximum.stages[1]!

@@ -20,6 +20,7 @@ import { NativeCommandEvidence, cancellationKey } from '../src/native-command-ev
 import { CommandCustodyCollector, readCommandDispatch, verifiedCancellationWinner, verifiedCleanupWorkspaces } from '../src/command-custody.js'
 import { CloudflareRunStore, R2ArtifactStore, stateWriter } from '../src/cloudflare-storage.js'
 import { RunCommandJournal } from '../src/run-command-journal.js'
+import { failedRunRetirementId, requestFailedRunRetirement } from '../src/engine-commands.js'
 import { ExecutionAuthorityStore } from '../src/execution-authority.js'
 import { R2AgentExecutionReceiptStore, type AgentExecutionReceipt } from '../src/agent-execution-receipt.js'
 import { reserveNativeLaunch, assertNativeTaskAdmission, assertRecordedTaskAdmission, assertFinishedSelectedTaskAdmission } from '../src/native-launch-authority.js'
@@ -992,6 +993,32 @@ it('preserves failed native custody until a later cancel', async () => {
   expect(response.status).toBe(202)
   expect(await settleControlledFailure(f.id, f.env)).toMatchObject({ mode: 'command-cancelled' })
   expect(f.sqlite.prepare('SELECT status FROM audit_execution_authority').get()!.status).toBe('retired')
+})
+
+it('a failed run retires itself with the cancel an operator would send', async () => {
+  const f = await fixture({ accepted: true, journaled: true, failure: 'unfinished' })
+  // An operator cancel already admitted retires the run; the engine adds no second one.
+  expect(await requestFailedRunRetirement(f.d1, f.state, async () => { throw new Error('no delivery expected') })).toBeNull()
+  f.sqlite.prepare('DELETE FROM audit_run_commands').run()
+  const markers: unknown[] = []
+  expect(await requestFailedRunRetirement(f.d1, f.state, async marker => { markers.push(marker) })).toBe(failedRunRetirementId)
+  const operation = (await f.journal.get(failedRunRetirementId))!
+  expect(operation).toMatchObject({ status: 'accepted', command: { action: 'cancel', expectedRevision: 0, scope: { kind: 'audit' } } })
+  expect(operation.command.reason).toBe('Retired by the engine after the run failed: synthetic executor failure with retained work')
+  expect(markers).toEqual([{ schemaVersion: 1, experimentId: f.state.experimentId, auditId: f.id, commandId: failedRunRetirementId,
+    commandDigest: operation.commandDigest, expectedRevision: 0, authority: f.owner }])
+  // Delivered like an operator's cancel: native work stops, the authority retires, the reason names the failure.
+  expect(await settleControlledFailure(f.id, f.env)).toMatchObject({ mode: 'command-cancelled' })
+  expect(f.actor.stopRevoked).toHaveBeenCalled()
+  expect(await f.runs.getState(f.id)).toMatchObject({ status: 'stopped', terminalReason: operation.command.reason })
+  expect(f.sqlite.prepare('SELECT status FROM audit_execution_authority').get()!.status).toBe('retired')
+  // A repeated failure cleanup registers the same delivery again and adds no command.
+  expect(await requestFailedRunRetirement(f.d1, f.state, async marker => { markers.push(marker) })).toBe(failedRunRetirementId)
+  expect(markers).toEqual([markers[0], markers[0]])
+  expect(await f.journal.revision()).toBe(1)
+  // Only a failed run retires itself.
+  expect(await requestFailedRunRetirement(f.d1, { ...f.state, status: 'running' }, async () => {
+    throw new Error('no delivery expected') })).toBeNull()
 })
 
 async function rehashFinishedHistory(state: RunState) {

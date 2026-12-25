@@ -65,6 +65,47 @@ it('retries the fork while the cancelled source is still retiring its native wor
     boundary: parseForkBoundary('frontier'), stamp: '8', sleep: async () => {} })).rejects.toThrow('HTTP 409')
 })
 
+it('waits for a failed audit\'s own cancel, and accepts a cancel refused because the audit was retired meanwhile', async () => {
+  // The audit is retiring itself: refork waits instead of sending a second cancel.
+  const calls: { method: string, body?: any }[] = []
+  let gets = 0
+  const self = async (method: 'GET' | 'POST', _path: string, body?: any) => {
+    calls.push({ method, body })
+    if (method === 'GET') {
+      gets += 1
+      return gets < 3 ? { revision: 4, settledRevision: 3, status: 'failed', stateReference: reference, runtimeRelease }
+        : { revision: 4, settledRevision: 4, status: 'stopped', stateReference: reference, runtimeRelease }
+    }
+    return { status: 'accepted', command: body }
+  }
+  const lines: string[] = []
+  const result = await refork({ call: self, experimentId: 'x', auditId: 'failed-audit', releaseDigest: 'e'.repeat(64),
+    boundary: parseForkBoundary('frontier'), stamp: '9', sleep: async () => {}, log: line => lines.push(line) })
+  expect(calls.filter(call => call.method === 'POST').map(call => call.body.action)).toEqual(['fork'])
+  expect(result).toMatchObject({ command: { action: 'fork', expectedRevision: 4 } })
+  expect(lines[0]).toContain('already retiring itself')
+  // A cancel sent just as the audit's own one settled is refused; the stopped audit is forked anyway.
+  let status = 'failed'
+  const raced = async (method: 'GET' | 'POST', _path: string, body?: any) => {
+    if (method === 'GET') return { revision: 5, status, stateReference: reference, runtimeRelease }
+    if (body.action === 'cancel') {
+      status = 'stopped'
+      throw Object.assign(new Error('HTTP 409'), { body: { error: 'audit lifecycle does not permit this command' } })
+    }
+    return { status: 'accepted', command: body }
+  }
+  await expect(refork({ call: raced, experimentId: 'x', auditId: 'failed-audit', releaseDigest: 'e'.repeat(64),
+    boundary: parseForkBoundary('frontier'), stamp: '10', sleep: async () => {} })).resolves.toMatchObject({ command: { action: 'fork' } })
+  // Any other refusal of the cancel is final.
+  const refused = async (method: 'GET' | 'POST', _path: string, body?: any) => {
+    if (method === 'GET') return { revision: 5, status: 'failed', stateReference: reference, runtimeRelease }
+    if (body.action === 'cancel') throw new Error('HTTP 500')
+    return { status: 'accepted', command: body }
+  }
+  await expect(refork({ call: refused, experimentId: 'x', auditId: 'failed-audit', releaseDigest: 'e'.repeat(64),
+    boundary: parseForkBoundary('frontier'), stamp: '11', sleep: async () => {} })).rejects.toThrow('HTTP 500')
+})
+
 it('forks a completed audit directly and refuses one that is still running', async () => {
   const done = server('completed')
   await refork({ call: done.call, experimentId: 'x', auditId: 'failed-audit', releaseDigest: 'e'.repeat(64),

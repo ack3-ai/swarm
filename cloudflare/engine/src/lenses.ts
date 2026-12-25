@@ -95,8 +95,9 @@ export function lensInstruction(definition: ExperimentDefinition, task: TaskDefi
   return `\n\n${definition.prompts.lensIntro}\n${lens.text}`
 }
 
-/** A stored release's lenses: the list and its intro together, each task's lens from that list on a lane that
- * builds on nothing, and pool wording only for listed lenses. A release without lenses has none of them. */
+/** A stored release's lenses: the list and its intro together, each task's lens from that list on a discovery
+ * research lane (one that builds on nothing, or whose plan entry set lens: true), never on the steering judge, and
+ * pool wording only for listed lenses. A release without lenses has none of them. */
 export function validateSealedLenses(definition: ExperimentDefinition): void {
   const lenses = definition.lenses
   const intro = definition.prompts.lensIntro
@@ -113,8 +114,8 @@ export function validateSealedLenses(definition: ExperimentDefinition): void {
         const id = task.research?.lens
         if (id === undefined) continue
         if (typeof id !== 'string' || !known(id)) throw new TypeError(`research task ${task.id} names unknown lens ${String(id)}`)
-        if (stage.kind !== 'discovery' || task.promptKind !== 'research' || task.research!.buildsOn !== 'none') {
-          throw new TypeError('only discovery research tasks that build on nothing take a lens')
+        if (stage.kind !== 'discovery' || task.promptKind !== 'research' || task.research!.steers !== undefined) {
+          throw new TypeError('only discovery research tasks take a lens, never the steering judge')
         }
       }
     }

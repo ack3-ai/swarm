@@ -24,7 +24,7 @@
     "maxModelCalls": 80,
     "maxDiscoveryRuntimeMs": 18000000
   },
-  "maxDiscoveryWaves": 16,
+  "maxDiscoveryWaves": 9,
   "modelPools": [
     {
       "id": "luna",

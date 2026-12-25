@@ -33,7 +33,8 @@ Compare `sourceReleaseDigest` with the source audit's release: a config edited
 since it was published seals to another digest. A frontier fork is checked by the
 engine only.
 
-`refork` recovers a stopped audit in one step: it cancels a failed audit and
+`refork` recovers a stopped audit in one step: it cancels a failed audit (or
+waits for the cancel the audit sent itself, see below) and
 waits for the cancel, reads the retired `stateReference`, revision and
 `runtimeRelease` from `controls`, and sends the fork with the published
 `RELEASE_DIGEST`. While the cancelled audit is still retiring its native work, the
@@ -100,6 +101,14 @@ pools continue. When they are done, discovery waits instead of closing, because
 the capped pool still has configured waves. Then either send `continue` with
 the same scope to run the remaining waves, or close discovery (below).
 
+### Pools the engine pauses
+
+The engine pauses a pool by itself when its optional lanes keep dropping out:
+two or more lanes in one wave, or one lane in two waves in a row. It sends an
+ordinary `pause` with the pool scope and ID `dropout-pause-wN-POOL`, listed like
+any other with its reason. Lift it with `continue` and the same scope, or close
+discovery ([Provider outages](running-audit.md#provider-outages)).
+
 ### Close discovery
 
 ```json
@@ -123,6 +132,17 @@ itself at its wave, time or budget limit; the dashboard shows that it holds.
 Send `close` to go on, or cancel and fork with more waves, time or budget.
 Saturation (`stopOnSaturation`) still closes it.
 
+## Failed runs
+
+A run that fails sends itself the `cancel` an operator would: command ID
+`retire-failed-run`, reason "Retired by the engine after the run failed:"
+followed by the failure. It is delivered and settled like any cancel: native
+work is stopped with its evidence kept, then the runtime lease is released, so
+the failed run's containers stop costing money. The audit ends `stopped`, and
+its reason still names the failure. When another cancel is already admitted,
+the engine sends none. If the self-cancel cannot be admitted or delivered, the
+run stays `failed` with its native work until you cancel it.
+
 ## Change models, prompts or budgets
 
 The manifest is the only configuration; commands carry no overrides.
@@ -132,8 +152,8 @@ The manifest is the only configuration; commands carry no overrides.
 2. Bring the source run to rest. A completed run qualifies. A failed or
    cancelled run qualifies once its native work is retired and its runtime
    lease released; a pause, a timeout or a missing status response does not.
-   A failed run keeps its native work until a `cancel` retires it, so cancel
-   it first.
+   A failed run cancels itself (see [Failed runs](#failed-runs)); if it is
+   still `failed`, cancel it first.
 3. Read the source's `stateReference` from `controls AUDIT_ID` and submit
    `fork` with the published `releaseDigest`, the target `runtimeRelease` and
    one boundary:

@@ -19,7 +19,7 @@ import { stateWriter } from '../src/cloudflare-storage.js'
 import { reconcileRunControls } from '../src/run-control-reconcile.js'
 import { CommandCustodyCollector } from '../src/command-custody.js'
 import { settleCancelledExecution, deliverRunControl, settleControlledFailure } from '../src/run-control-executor.js'
-import { sha256 } from '../src/canonical.js'
+import { canonicalJson, sha256 } from '../src/canonical.js'
 import { runStateKey } from '../src/run-state-pointer.js'
 
 const closes: Array<() => void> = []
@@ -120,6 +120,7 @@ it('the actual Workflow bootstrap durably fails readiness without starting model
     bootstrapExecution, stateWriter, workflowProgress, waveStepConfig, failureForWorkflowProgress,
     CommandCustodyCollector, ExecutionAuthorityStore, RunCommandJournal, settleCancelledExecution, settleControlledFailure,
     workflowFailureDisposition, isPermanentRunFailure, NonRetryableError: class extends Error {},
+    canonicalJson, sha256, requestFailedRunRetirement: vi.fn(async () => 'retire-failed-run'),
     runIdPattern: /^[a-z0-9._-]+$/, engineRole: () => 'runtime',
     assertLocalRuntime: (env: Env, runtime: RuntimeRelease) => { expect(sameRuntimeRelease(localRuntimeRelease(env), runtime)).toBe(true) } }
   const Workflow = new Function(...Object.keys(deps), `${code}; return AuditWorkflow;`)(...Object.values(deps))
@@ -138,4 +139,10 @@ it('the actual Workflow bootstrap durably fails readiness without starting model
   expect(failed.modelStartedAt).toBe(f.successor.modelStartedAt)
   expect(f.env.AGENT_SANDBOX.getByName).not.toHaveBeenCalled()
   await expect(f.owners.assertActive(f.successor.executionAuthority!)).resolves.toBeUndefined()
+  // Each failure cleanup step asks the failed run to retire itself (idempotent: one command ID); the
+  // cancel settles later, through its own delivery.
+  expect(deps.requestFailedRunRetirement).toHaveBeenCalledTimes(2)
+  for (const call of deps.requestFailedRunRetirement.mock.calls as unknown[][]) {
+    expect(call[1]).toMatchObject({ runId: f.successor.runId, status: 'failed' })
+  }
 })

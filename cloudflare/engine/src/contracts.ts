@@ -341,6 +341,8 @@ export interface ModelConnection {
   headersEnv?: Record<string, string>
   /** Treat a 429 with Retry-After as a resetting usage window: DSH waits for it instead of failing. */
   usageWindowWait?: boolean
+  /** Send the session ID as `prompt_cache_key`, so a gateway can keep a session on the server that caches its prompt. */
+  promptCacheKey?: boolean
   contextWindow?: number
   maxTokens?: number
   /** Optional operator-supplied estimate for this sealed connection and pool model. */

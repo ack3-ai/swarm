@@ -5,7 +5,8 @@ import { observeExpiredFixture } from './fixture-native-observation.js'
 import { assertCompletedRunDelivery, deliverCompletedRun, registerCompletedRunDelivery } from './completed-run-delivery.js'
 import type { CoordinatorDeliveryMarker, LaunchDeliveryMarker } from './run-control-delivery.js'
 import { verifiedCleanupWorkspaces } from './command-custody.js'
-import { RunControlDelivery, registerDelivery } from './run-control-delivery.js'
+import { assertRunControlDelivery, RunControlDelivery, registerDelivery } from './run-control-delivery.js'
+import { requestFailedRunRetirement, requestPoolDropoutPause } from './engine-commands.js'
 import { deliverRunControl, settleCancelledExecution, settleControlledFailure, assertExecutionOwner } from './run-control-executor.js'
 import { bootstrapExecution } from './root-execution.js'
 import { CommandCustodyCollector } from './command-custody.js'
@@ -134,6 +135,16 @@ export class ExperimentCoordinator extends DurableObject<Env> {
         assertCompletedRunDelivery(marker)
         if (engineRole(this.env) !== 'runtime' || marker.experimentId !== experimentId) throw new Error('completed delivery destination differs')
         assertLocalRuntime(this.env, marker.runtimeRelease)
+        await new RunControlDelivery<CoordinatorDeliveryMarker>(this.ctx.storage).register(marker)
+        return json({ markerDigest: await sha256(marker) })
+      }
+      // A command the runtime sent itself (engine-commands.ts), delivered from here like an operator's.
+      if (request.method === 'POST' && url.pathname === '/control-deliveries') {
+        const marker: unknown = await request.json()
+        assertRunControlDelivery(marker)
+        if (engineRole(this.env) !== 'runtime' || 'kind' in marker || marker.experimentId !== experimentId) {
+          throw new Error('control delivery destination differs')
+        }
         await new RunControlDelivery<CoordinatorDeliveryMarker>(this.ctx.storage).register(marker)
         return json({ markerDigest: await sha256(marker) })
       }
@@ -554,6 +565,7 @@ export class AuditWorkflow extends WorkflowEntrypoint<Env, AuditWorkflowPayload>
         policy: audit0RunPolicy,
         onWaveAdmission: persist,
         reconcileControls,
+        requestPoolPause: dropout => requestPoolDropoutPause(this.env.INDEX, machine.view(), dropout),
         onCheckpoint: async checkpoint => { pendingCheckpoints.push(checkpoint) },
       })
       if (!controlsReady || machine.view().status !== 'running') {
@@ -635,7 +647,11 @@ export class AuditWorkflow extends WorkflowEntrypoint<Env, AuditWorkflowPayload>
   ): Promise<Awaited<ReturnType<typeof disposeTerminalWorkspaces>> | {
     mode: 'command-cancelled'; workspaceKeys: string[]; activeWorkspaceKeys: string[]; retainedWorkspaceKeys: string[]; proofDigest: string
   } | Awaited<ReturnType<typeof settleControlledFailure>>> {
-    if (state.status === 'failed') return settleControlledFailure(state.runId, this.env)
+    if (state.status === 'failed') {
+      const retained = await settleControlledFailure(state.runId, this.env)
+      if (retained.mode === 'controlled-failure-retained') await this.retireFailedRun(state)
+      return retained
+    }
     if (state.journal?.at(-2)?.type === 'run.cancelled') {
       return settleCancelledExecution(state, this.env)
     }
@@ -661,6 +677,23 @@ export class AuditWorkflow extends WorkflowEntrypoint<Env, AuditWorkflowPayload>
       throw new TransientRunFailure('completed workspace cleanup retains active or recoverable work')
     }
     return cleanup
+  }
+
+  /** Best effort: when this fails, the run stays failed with its containers until an operator cancels it. */
+  private async retireFailedRun(state: RunState): Promise<void> {
+    try {
+      await requestFailedRunRetirement(this.env.INDEX, state, async marker => {
+        const coordinator = this.env.COORDINATORS.get(this.env.COORDINATORS.idFromName(state.experimentId))
+        const response = await coordinator.fetch('https://coordinator/control-deliveries', { method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-ack3-experiment': state.experimentId }, body: canonicalJson(marker) })
+        if (!response.ok || (await response.json<{ markerDigest?: string }>()).markerDigest !== await sha256(marker)) {
+          throw new Error('control delivery registration is unconfirmed')
+        }
+      })
+    } catch (error) {
+      console.error(canonicalJson({ schemaVersion: 1, kind: 'failed-run-retirement-failed', runId: state.runId,
+        error: error instanceof Error ? error.message.slice(0, 300) : String(error) }))
+    }
   }
 
   private async cleanupPersistedTerminal(runId: string, store: CloudflareRunStore): Promise<WaveProgress> {

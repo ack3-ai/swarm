@@ -16,7 +16,7 @@ const runner = receiptWrapper ?? process.env.DSH_RUNNER_BIN
 let modules = dirname(await realpath(bin))
 while (!modules.endsWith('/node_modules') && dirname(modules) !== modules) modules = dirname(modules)
 assert.ok(modules.endsWith('/node_modules'))
-assert.equal(JSON.parse(await readFile(join(modules, '@deepseek-ai/dsh/package.json'))).version, '0.2.1-rc.2')
+assert.equal(JSON.parse(await readFile(join(modules, '@deepseek-ai/dsh/package.json'))).version, '0.3.0-rc.4')
 
 const cases = [
   { name: 'minute-outage', outageMs: 60_000 },

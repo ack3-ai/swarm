@@ -39,6 +39,14 @@ describe('experiment config compiler', () => {
     expect(() => compileExperimentConfig(windowed)).toThrow('invalid usageWindowWait')
   })
 
+  it('accepts an opt-in prompt cache key only as a boolean on a DSH connection', () => {
+    const keyed: any = structuredClone(document)
+    keyed.modelPools[1].connection.promptCacheKey = true
+    expect(compileExperimentConfig(keyed).definition.pools[1]!.connection?.promptCacheKey).toBe(true)
+    keyed.modelPools[1].connection.promptCacheKey = 'yes'
+    expect(() => compileExperimentConfig(keyed)).toThrow('invalid promptCacheKey')
+  })
+
   it('defaults both harnesses to official Exa and rejects retired routing', () => {
     const manifest = { ...document, forceSearch: true, nativeSearch: {} }
     expect(compileExperimentConfig(manifest).definition.nativeSearch?.searchConnection)
@@ -243,7 +251,7 @@ describe('experiment config compiler', () => {
   })
 
   it('expands the compact audit manifest into the exact executable topology', () => {
-    // The shared fixture keeps 16 waves so requests stay small; this checks the 64-wave maximum.
+    // The shared fixture keeps few waves so requests stay small; this checks the 64-wave maximum.
     const body = compileExperimentConfig({ ...document, maxDiscoveryWaves: 64 })
     const discovery = body.definition.stages.find(stage => stage.kind === 'discovery')!
     expect(discovery.waves).toHaveLength(64)

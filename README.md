@@ -111,7 +111,7 @@ models or budgets, [fork](docs/audit-controls.md) with a new manifest.
 A dedicated Cloudflare account with Workers Paid, a Zero Trust organization
 and a workers.dev subdomain; a ChatGPT plan with Codex, a Claude subscription
 or an API key for an OpenAI-compatible endpoint; an Exa API key; Node.js and
-pnpm ([package.json](package.json)), Terraform 1.15.x, Docker with buildx, Git,
+pnpm ([package.json](package.json)), Terraform 1.17.x, Docker with buildx, Git,
 `jq` and `zstd`. [First-time setup](cloudflare/engine/README.md#first-time-setup)
 covers provisioning and what the account retains.
 

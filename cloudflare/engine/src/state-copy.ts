@@ -8,13 +8,27 @@ const arrayIndexLike = /^(?:0|[1-9][0-9]*)$/
  * objects (a command's dispatches repeat the same visible research); it never
  * outlives that caller. */
 export function parseStateJson<T>(content: string, strings = new Map<string, string>()): T {
-  return JSON.parse(content, (_key, value: unknown) => {
-    if (typeof value !== 'string') return value
-    const shared = strings.get(value)
-    if (shared !== undefined) return shared
-    strings.set(value, value)
-    return value
-  }) as T
+  const root: unknown = JSON.parse(content)
+  if (root === null || typeof root !== 'object') return (typeof root === 'string' ? shareString(root, strings) : root) as T
+  // Sharing in place gives the same result as a JSON.parse reviver, which runs a callback for
+  // every number and container too and takes about four times as long.
+  const pending: (Record<string, unknown> | unknown[])[] = [root as Record<string, unknown>]
+  while (pending.length > 0) {
+    const container = pending.pop() as Record<string, unknown>
+    for (const key of Object.keys(container)) {
+      const entry = container[key]
+      if (typeof entry === 'string') container[key] = shareString(entry, strings)
+      else if (entry !== null && typeof entry === 'object') pending.push(entry as Record<string, unknown>)
+    }
+  }
+  return root as T
+}
+
+function shareString(value: string, strings: Map<string, string>): string {
+  const shared = strings.get(value)
+  if (shared !== undefined) return shared
+  strings.set(value, value)
+  return value
 }
 
 // RunState is JSON data. Copy its containers without re-allocating every

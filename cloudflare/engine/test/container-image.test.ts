@@ -20,14 +20,13 @@ describe('container image', () => {
 
   it('locks the DSH runtime and fails the image build on the incompatible app-boot export', () => {
     const exact = {
-      '@anthropic-ai/claude-agent-sdk': '0.3.304',
-      '@deepseek-ai/dsh': '0.2.1-rc.2',
-      '@deepseek-ai/dsh-app-boot': '0.2.1-rc.2',
-      '@deepseek-ai/dsh-base': '0.2.1-rc.2',
-      '@deepseek-ai/dsh-headless': '0.2.1-rc.2',
-      '@deepseek-ai/dsh-web-search-exa': '0.2.1-rc.2',
-      '@deepseek-ai/dsh-llm-pi-ai': '0.2.1-rc.2',
-      '@openai/codex': '0.165.0',
+      '@anthropic-ai/claude-agent-sdk': '0.3.355',
+      '@deepseek-ai/dsh': '0.3.0-rc.4',
+      '@deepseek-ai/dsh-app-boot': '0.3.0-rc.4',
+      '@deepseek-ai/dsh-base': '0.3.0-rc.4',
+      '@deepseek-ai/dsh-headless': '0.3.0-rc.4',
+      '@deepseek-ai/dsh-llm-pi-ai': '0.3.0-rc.4',
+      '@openai/codex': '0.179.0',
     }
     expect(harnessPackage.dependencies).toEqual(exact)
     const lockedPackages = harnessLock.packages as Record<string, { version?: string }>
@@ -35,7 +34,7 @@ describe('container image', () => {
       expect(lockedPackages[`node_modules/${name}`]?.version).toBe(version)
     }
     expect(dockerfile).toContain('npm ci --ignore-scripts --prefix /opt/harness')
-    expect(lockedPackages['node_modules/@earendil-works/pi-ai']?.version).toBe('1.3.0')
+    expect(lockedPackages['node_modules/@earendil-works/pi-ai']?.version).toBe('1.10.0')
     expect(dockerfile).toContain('node /opt/harness/patch-dsh-pi.mjs /opt/harness')
     expect(dockerfile.indexOf('node /opt/harness/patch-dsh-pi.mjs')).toBeGreaterThan(dockerfile.indexOf('npm ci --ignore-scripts'))
     expect(dockerfile.indexOf('node /opt/harness/patch-dsh-pi.mjs')).toBeLessThan(dockerfile.indexOf('npm rebuild'))
