@@ -19,6 +19,28 @@ it('preserves JSON bytes and independent evidence containers when sharing string
   expect(Object.prototype).not.toHaveProperty('polluted')
 })
 
+it('parses exactly like the reviver it replaced, and shares equal strings the same way', () => {
+  function historical(content: string, strings: Map<string, string>): unknown {
+    return JSON.parse(content, (_key, value: unknown) => {
+      if (typeof value !== 'string') return value
+      const shared = strings.get(value)
+      if (shared !== undefined) return shared
+      strings.set(value, value)
+      return value
+    })
+  }
+  for (const content of ['"text"', '7', 'null', 'true', '[]', '{}', '["a","a",["b",null,1.5,-0]]',
+    '{"b":"x","a":{"b":"x","1":"y","0":["x",{}]},"":""}', '{"a":1,"a":"last wins"}',
+    '{"__proto__":"text","constructor":{"__proto__":["text"]},"toString":"x"}']) {
+    const expected = new Map<string, string>(), actual = new Map<string, string>()
+    const before = historical(content, expected), after = parseStateJson(content, actual)
+    expect(Object.is(after, before) || typeof after === 'object').toBe(true)
+    expect(JSON.stringify(after)).toBe(JSON.stringify(before))
+    expect([...actual.keys()].sort()).toEqual([...expected.keys()].sort())
+  }
+  expect(Object.prototype.toString.call({})).toBe('[object Object]')
+})
+
 it('shares only immutable string values across independent JSON copies', async () => {
   const strings = new Map<string, string>()
   const source = { nested: [{ text: 'repeated evidence'.repeat(1000) }], empty: '' }

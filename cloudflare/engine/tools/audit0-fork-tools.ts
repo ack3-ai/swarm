@@ -50,6 +50,8 @@ export function parseForkBoundary(value: string | undefined): ForkBoundaryArgume
 
 interface ControlsView {
   revision: number
+  /** Commands the run has settled; below `revision` while a command is still applying. */
+  settledRevision?: number
   status: string
   stateReference: { runId: string, state: { generation: number, digest: string } }
   runtimeRelease?: RuntimeRelease | null
@@ -80,20 +82,39 @@ export async function refork(input: {
   if (view.status === 'running' || view.status === 'created') {
     throw new Error(`audit ${auditId} is ${view.status}; pause and cancel it, or wait for it to finish, before a refork`)
   }
+  // A failed audit sends itself a cancel (retire-failed-run): wait for a pending one instead of sending another.
+  for (let poll = 0; view.status === 'failed' && (view.settledRevision ?? view.revision) < view.revision
+    && poll < (input.maxPolls ?? 120); poll += 1) {
+    if (poll === 0) log(`audit ${auditId} is already retiring itself; waiting for its cancel`)
+    await sleep(input.pollMs ?? 5_000)
+    view = controlsView(await call('GET', commands))
+  }
   if (view.status === 'failed') {
     const cancel = parseRunCommand({ id: `refork-cancel-${stamp}`, expectedRevision: view.revision, action: 'cancel',
       scope: { kind: 'audit' }, reason: 'Retire the failed audit before a refork' })
     log(`cancelling failed audit ${auditId} (command ${cancel.id})`)
-    let operation = await call('POST', commands, cancel)
-    for (let poll = 0; !['applied', 'rejected', 'failed'].includes(String(operation.status)); poll += 1) {
-      if (poll >= (input.maxPolls ?? 120)) throw new Error(`cancel ${cancel.id} is still ${String(operation.status)}; check it with: audit0 controls ${auditId} ${cancel.id}`)
-      await sleep(input.pollMs ?? 5_000)
-      operation = await call('GET', `${commands}/${cancel.id}`)
+    let operation: Record<string, unknown>
+    try {
+      operation = await call('POST', commands, cancel)
+      for (let poll = 0; !['applied', 'rejected', 'failed'].includes(String(operation.status)); poll += 1) {
+        if (poll >= (input.maxPolls ?? 120)) throw new Error(`cancel ${cancel.id} is still ${String(operation.status)}; check it with: audit0 controls ${auditId} ${cancel.id}`)
+        await sleep(input.pollMs ?? 5_000)
+        operation = await call('GET', `${commands}/${cancel.id}`)
+      }
+    } catch (error) {
+      // The audit's own cancel may have retired it meanwhile, which refuses this one.
+      view = controlsView(await call('GET', commands))
+      if (view.status !== 'stopped') throw error
+      operation = { status: 'applied' }
+      log(`audit ${auditId} was retired meanwhile`)
     }
     if (operation.status !== 'applied') {
-      throw new Error(`cancel ${cancel.id} was ${String(operation.status)}: ${JSON.stringify(operation.detail ?? operation)}`)
-    }
-    log(`cancel ${cancel.id} applied`)
+      view = controlsView(await call('GET', commands))
+      if (view.status !== 'stopped') {
+        throw new Error(`cancel ${cancel.id} was ${String(operation.status)}: ${JSON.stringify(operation.detail ?? operation)}`)
+      }
+      log(`audit ${auditId} was retired by an earlier cancel`)
+    } else log(`cancel ${cancel.id} applied`)
     view = controlsView(await call('GET', commands))
   }
   const runtimeRelease = input.runtimeRelease ?? view.runtimeRelease ?? undefined

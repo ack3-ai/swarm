@@ -91,6 +91,7 @@ export function codexAdvisorArguments(input, workspaceId, home) {
     '--model', input.model,
     '--disable', 'multi_agent', '--disable', 'multi_agent_v2', '--config', 'agents.enabled=false',
     '--disable', 'plugins', '--disable', 'apps', '--disable', 'plugin_sharing', '--disable', 'standalone_web_search',
+    '--disable', 'external_agent_memory_import',
     '--ignore-user-config', '--ignore-rules', '--skip-git-repo-check', '--json',
     '--config', `model_reasoning_effort="${input.reasoningEffort}"`, '--config', 'approval_policy="never"',
     '--config', 'sandbox_mode="read-only"',

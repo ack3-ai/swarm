@@ -139,6 +139,32 @@ describe('lenses', () => {
       }
     })
 
+    it('deals a lens to a building lane whose plan entry sets lens: true, and keeps its peer', () => {
+      const build = (lane: number, extra: object = {}) => ({ role: 'builder', buildsOn: `previous-wave/research-${lane}`, ...extra })
+      const researchPlan = { first: [{ role: 'a' }, { role: 'b' }],
+        cycle: [[build(2), build(1, { lens: true })], [build(2, { lens: true }), build(1, { lens: true })]] }
+      const planned = compile(layout({ luna: 2 }, 4, { researchPlan }), withLenses()).definition
+      // Only flagged builders take a lens; the unflagged one beside them takes none and uses none up.
+      expect(dealt(planned)).toEqual([[0, 1], ['-', 2], [3, 4], ['-', 5]])
+      const fresh = discovery(planned).waves[2]!.tasks
+      expect(fresh.map(task => task.research!.buildsOn)).toEqual(['wave-1/research-2', 'wave-1/research-1'])
+      expect(fresh.map(task => task.research!.role)).toEqual(['builder', 'builder'])
+      // Without lenses in the prompt file, lens: true changes nothing.
+      const unflagged = { ...researchPlan, cycle: [[build(2), build(1)], [build(2), build(1)]] }
+      expect(canonicalJson(compile(layout({ luna: 2 }, 4, { researchPlan }), prompts).definition))
+        .toBe(canonicalJson(compile(layout({ luna: 2 }, 4, { researchPlan: unflagged }), prompts).definition))
+      expect(() => compile(layout({ luna: 2 }, 4, { researchPlan: { ...researchPlan, cycle: [[build(1, { lens: 'yes' }), build(2)]] } }),
+        withLenses())).toThrow('researchPlan.cycle[0][0].lens must be true when set')
+    })
+
+    it('gives a lane a new lens each time when waves without lenses lie between', () => {
+      const deal = dealLenses([8, 0, 8, 0, 0, 8], 5)
+      for (let lane = 0; lane < 8; lane += 1) {
+        const lensesOfLane = [0, 2, 5].map(wave => deal[wave]![lane]!)
+        expect(new Set(lensesOfLane).size, `lane ${lane + 1}: ${lensesOfLane.join(', ')}`).toBe(3)
+      }
+    })
+
     it('keeps a pool with lenses: false on today\'s prompt and deals only to the other pools', () => {
       const agents = { luna: 2, deepseek: 2 }, optOut = { deepseek: { lenses: false } }
       const control = compile({ ...layout(agents, 3), modelPools: pools(agents, optOut) }, withLenses()).definition
@@ -283,8 +309,10 @@ describe('lenses', () => {
       .toThrow(`research task ${firstTask(dealtRelease).id} names unknown lens ghost`)
     expect(stored(definition => { delete definition.lenses; delete definition.prompts.lensIntro }))
       .toThrow(`research task ${firstTask(dealtRelease).id} names unknown lens trust-boundaries`)
-    expect(stored(definition => { firstTask(definition).research.buildsOn = 'wave-0/research-1' }))
-      .toThrow('only discovery research tasks that build on nothing take a lens')
+    expect(stored(definition => { firstTask(definition).research.steers = [{ pool: 'deepseek', lanes: 1 }] }))
+      .toThrow('only discovery research tasks take a lens, never the steering judge')
+    expect(stored(definition => { firstTask(definition).promptKind = 'synthesis' }))
+      .toThrow('only discovery research tasks take a lens, never the steering judge')
     expect(stored(definition => { definition.poolPrompts = { deepseek: { lenses: { ghost: 'x' } } } }))
       .toThrow('model pool deepseek rewords unknown lens ghost')
     expect(stored(definition => { definition.poolPrompts = { deepseek: { lenses: { 'edge-values': ' ' } } } }))

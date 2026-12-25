@@ -2,3 +2,6 @@ packages:
   - cloudflare/*
 
 autoInstallPeers: false
+
+# Resolve only package versions that have been public for at least a day (minutes).
+minimumReleaseAge: 1440

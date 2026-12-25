@@ -3,19 +3,32 @@ import { compareText } from './text-order.js'
 
 const encoder = new TextEncoder()
 const arrayIndexLike = /^(?:0|[1-9][0-9]*)$/
-// Records repeat a small set of key names; their JSON form is cached (bounded).
-const quotedKeys = new Map<string, string>()
-function quotedKey(key: string): string {
-  let quoted = quotedKeys.get(key)
-  if (quoted === undefined) {
-    quoted = JSON.stringify(key)
+const letterOrDigitKey = /^[A-Za-z0-9]+$/
+/** What the writer needs to know about a key name: its JSON form with the colon, whether it is
+ * integer-like, and its lower-case form when plain character order decides its place. */
+interface KeyName { key: string, json: string, folded: string | null, indexLike: boolean }
+// Records repeat a small set of key names; what is known about each is cached (bounded).
+const keyNames = new Map<string, KeyName>()
+function keyName(key: string): KeyName {
+  let name = keyNames.get(key)
+  if (name === undefined) {
+    name = { key, json: `${JSON.stringify(key)}:`, folded: letterOrDigitKey.test(key) ? key.toLowerCase() : null,
+      indexLike: arrayIndexLike.test(key) }
     if (key.length <= 128) {
-      if (quotedKeys.size >= 8192) quotedKeys.clear()
-      quotedKeys.set(key, quoted)
+      if (keyNames.size >= 8192) keyNames.clear()
+      keyNames.set(key, name)
     }
   }
-  return quoted
+  return name
 }
+
+/** The same order as compareText. ASCII letters and digits order by character with case ignored;
+ * only keys that differ in case alone, or hold other characters, need the collator. */
+function compareNames(left: KeyName, right: KeyName): number {
+  return left.folded === null || right.folded === null || left.folded === right.folded
+    ? compareText(left.key, right.key) : left.folded < right.folded ? -1 : 1
+}
+export const compareKeys = (left: string, right: string): number => compareNames(keyName(left), keyName(right))
 
 /** Thrown inside a strict walk when the value is not plain JSON data. */
 export const notPlainData = Symbol('not plain data')
@@ -27,22 +40,12 @@ export const notPlainData = Symbol('not plain data')
 // functions, symbols, bigints, cycles), so the caller can use that path instead.
 function writeChunks(value: unknown, emit: (chunk: string) => void, strict = false): void {
   const parents = new Set<object>()
-  let parts: string[] = [], length = 0
-  const flush = () => {
-    if (length > 0) emit(parts.join(''))
-    parts = []
-    length = 0
-  }
-  const token = (text: string) => {
-    parts.push(text)
-    length += text.length
-    if (length >= 64 * 1024) flush()
-  }
-  const skipped = (child: unknown) => typeof child === 'function' || typeof child === 'symbol'
+  let text = ''
   // A direct visitor avoids forwarding every small token through a generator
   // at each enclosing object/array depth.
   const visit = (entry: unknown): void => {
-    if (entry !== null && typeof entry === 'object') {
+    if (typeof entry === 'string') text += JSON.stringify(entry)
+    else if (entry !== null && typeof entry === 'object') {
       if (strict) {
         if (parents.has(entry) || 'toJSON' in entry) throw notPlainData
         if (!Array.isArray(entry)) {
@@ -52,51 +55,64 @@ function writeChunks(value: unknown, emit: (chunk: string) => void, strict = fal
       } else if (parents.has(entry)) throw new TypeError('canonical values cannot contain cycles')
       parents.add(entry)
       if (Array.isArray(entry)) {
-        token('[')
+        text += '['
         for (let i = 0; i < entry.length; i++) {
-          if (i > 0) token(',')
-          const child: unknown = entry[i]
-          if (strict && skipped(child)) throw notPlainData
-          if (child === undefined || skipped(child)) token('null')
+          if (i > 0) text += ','
+          const child: unknown = entry[i], kind = typeof child
+          if (kind === 'function' || kind === 'symbol') {
+            if (strict) throw notPlainData
+            text += 'null'
+          } else if (child === undefined) text += 'null'
           else visit(child)
         }
-        token(']')
+        text += ']'
       } else {
-        // Sorted keys, except that integer-like keys follow JavaScript property
-        // order (ascending, first), as Object.fromEntries would place them.
-        const pairs: [string, unknown][] = []
-        let indexLike = false
-        for (const key of Object.keys(entry)) {
-          const child: unknown = (entry as Record<string, unknown>)[key]
-          if (strict && skipped(child)) throw notPlainData
-          if (child === undefined || skipped(child)) continue
-          if (!indexLike && key.charCodeAt(0) <= 57 && arrayIndexLike.test(key)) indexLike = true
-          pairs.push([key, child])
+        // Stored records are read back with their keys in order already, so check before sorting.
+        const keys = Object.keys(entry)
+        let names = new Array<KeyName>(keys.length), sorted = true, indexLike = false
+        for (let i = 0; i < keys.length; i++) {
+          const name = names[i] = keyName(keys[i]!)
+          if (name.indexLike) indexLike = true
+          if (sorted && i > 0 && compareNames(names[i - 1]!, name) > 0) sorted = false
         }
-        pairs.sort(([left], [right]) => compareText(left, right))
-        const ordered = indexLike ? Object.entries(Object.fromEntries(pairs)) : pairs
-        token('{')
-        for (let i = 0; i < ordered.length; i++) {
-          if (i > 0) token(',')
-          const [key, child] = ordered[i]!
-          token(quotedKey(key))
-          token(':')
+        if (!sorted) names.sort(compareNames)
+        // Integer-like keys follow JavaScript property order (ascending, first), as
+        // Object.fromEntries places them.
+        if (indexLike) names = Object.keys(Object.fromEntries(names.map(name => [name.key, null]))).map(keyName)
+        text += '{'
+        let first = true
+        for (const name of names) {
+          const child: unknown = (entry as Record<string, unknown>)[name.key], kind = typeof child
+          if (kind === 'function' || kind === 'symbol') {
+            if (strict) throw notPlainData
+            continue
+          }
+          if (child === undefined) continue
+          if (first) first = false
+          else text += ','
+          text += name.json
           visit(child)
         }
-        token('}')
+        text += '}'
       }
       parents.delete(entry)
-    } else {
-      if (strict && entry !== null && typeof entry !== 'string' && typeof entry !== 'number'
-        && typeof entry !== 'boolean') throw notPlainData
-      if (typeof entry === 'number' && !Number.isFinite(entry)) throw new TypeError('canonical values cannot contain non-finite numbers')
-      const text = JSON.stringify(entry)
-      if (text === undefined) throw new TypeError('canonical root must be JSON serializable')
-      token(text)
+    } else if (typeof entry === 'number') {
+      if (!Number.isFinite(entry)) throw new TypeError('canonical values cannot contain non-finite numbers')
+      text += JSON.stringify(entry)
+    } else if (entry === null || typeof entry === 'boolean') text += String(entry)
+    else {
+      if (strict) throw notPlainData
+      const other = JSON.stringify(entry)
+      if (other === undefined) throw new TypeError('canonical root must be JSON serializable')
+      text += other
+    }
+    if (text.length >= 64 * 1024) {
+      emit(text)
+      text = ''
     }
   }
   visit(value)
-  flush()
+  if (text.length > 0) emit(text)
 }
 
 /** Canonical JSON text of plain data, or null where the historical canonicalJson must decide. */

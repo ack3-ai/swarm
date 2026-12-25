@@ -6,6 +6,8 @@ const dshReasoningEfforts = new Set(['none', 'low', 'high', 'max'])
 // the provider changes only the connection and model identity.
 const dshRetryableCodes = [
   'EMPTY_RESPONSE',
+  // A tool call with broken arguments (DSH 0.3.0 reports it as its own code): ask again instead of ending the turn.
+  'INVALID_TOOL_ARGUMENTS',
   'RATE_LIMIT',
   'SERVER',
   'TIMEOUT',
@@ -240,6 +242,7 @@ export function renderDshReasoningPatch(input) {
     '          thinkingFormat: deepseek',
     '          supportsDeveloperRole: false',
     '          supportsStore: false',
+    ...(input.connection.promptCacheKey === true ? ['          promptCacheKeyMode: enabled'] : []),
     '          maxTokensField: max_tokens',
     '          requiresReasoningContentOnAssistantMessages: true',
     '        models:',
@@ -290,8 +293,6 @@ export function renderDshReasoningPatch(input) {
     '- id: tool-subagent-fork',
     '  disabled: true',
     '- id: tool-subagent-control',
-    '  disabled: true',
-    '- id: tool-subagent-list-agents',
     '  disabled: true',
     '- id: subagent-spawn-in-process',
     '  disabled: true',

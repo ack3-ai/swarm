@@ -7,8 +7,8 @@ import { PermanentRunFailure, TransientRunFailure } from './run-errors.js'
 // ever does. Containers get the login without its refresh token; the full login is kept here, encrypted in R2
 // with ACK3_CODEX_LOGIN_KEY, and starts from the uploaded login (the "seed") whenever a new one is uploaded.
 
-/** From the Codex CLI 0.165.0 binary (the version in the image): its renewal endpoint and public client ID.
- * Codex sends a form with grant_type, refresh_token, client_id (and a refresh_reason this engine leaves out). */
+/** From the Codex CLI 0.179.0 source (the version in the image; unchanged since 0.165.0): its renewal endpoint and
+ * public client ID. Codex posts JSON with grant_type, client_id, refresh_token (and a refresh_reason this engine leaves out). */
 export const CODEX_TOKEN_URL = 'https://auth.openai.com/oauth/token'
 export const CODEX_CLIENT_ID = 'app_EMoamEEZ73f0CkXaXp7hrann'
 /** Renew well before Codex would on its own (8 days), so a container never needs to. */
@@ -112,9 +112,9 @@ export class CodexLoginKeeper {
       try {
         response = await this.fetcher(CODEX_TOKEN_URL, {
           method: 'POST',
-          headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
-          body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: String(parsed.tokens.refresh_token),
-            client_id: CODEX_CLIENT_ID }).toString(),
+          headers: { 'content-type': 'application/json', accept: 'application/json' },
+          body: JSON.stringify({ client_id: CODEX_CLIENT_ID, grant_type: 'refresh_token',
+            refresh_token: String(parsed.tokens.refresh_token) }),
         })
       } catch (error) {
         this.log('codex-login-renewal-failed', { binding, status: null, error: error instanceof Error ? error.name : 'unknown' })

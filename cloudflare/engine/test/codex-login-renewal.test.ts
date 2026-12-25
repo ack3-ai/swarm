@@ -37,11 +37,11 @@ function etagR2() {
   return { objects, bucket: bucket as unknown as R2Bucket }
 }
 
-function renewalService(reply: (form: URLSearchParams) => Response) {
+function renewalService(reply: (body: Record<string, unknown>) => Response) {
   return vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
     expect(String(url)).toBe(CODEX_TOKEN_URL)
-    expect(new Headers(init!.headers).get('content-type')).toBe('application/x-www-form-urlencoded')
-    return reply(new URLSearchParams(String(init!.body)))
+    expect(new Headers(init!.headers).get('content-type')).toBe('application/json')
+    return reply(JSON.parse(String(init!.body)))
   })
 }
 
@@ -61,8 +61,8 @@ it('gives a fresh login to containers without its refresh token and does not ren
 it('renews an old login once, stores it encrypted, and serves the renewed one afterwards', async () => {
   const { bucket, objects } = etagR2()
   const log = vi.fn()
-  const fetcher = renewalService(form => {
-    expect(Object.fromEntries(form)).toEqual({ grant_type: 'refresh_token', refresh_token: 'rt-seed', client_id: CODEX_CLIENT_ID })
+  const fetcher = renewalService(body => {
+    expect(body).toEqual({ grant_type: 'refresh_token', refresh_token: 'rt-seed', client_id: CODEX_CLIENT_ID })
     return Response.json({ ...tokens('new'), refresh_token: 'rt-2' })
   })
   const keeper = new CodexLoginKeeper(bucket, key, { fetch: fetcher as any, now: () => now, log })

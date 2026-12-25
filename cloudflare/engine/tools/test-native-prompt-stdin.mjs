@@ -70,7 +70,8 @@ try {
     : message.content.map(part => part.text ?? '').join('')
   const hash = value => createHash('sha256').update(value).digest('hex')
   const userPrompts = request => request.messages.filter(m => m.role === 'user').map(text)
-    .filter(value => !value.startsWith('Current runtime context. This snapshot supersedes earlier runtime-context snapshots.'))
+    // DSH adds this message itself (0.2 worded it differently).
+    .filter(value => !value.startsWith('<system-reminder>\nThe following information describes your current session'))
   assert.deepEqual(userPrompts(requests[0]).map(hash), [hash(prompt)])
   assert.deepEqual(userPrompts(requests[1]).map(hash), [hash(prompt), hash(resumePrompt)])
   assert.ok(requests[1].messages.some(m => m.role === 'assistant' && text(m) === 'fixture-complete'))

@@ -24,7 +24,11 @@ import { sealPoolPrompts } from '../pool-prompts.js'
 import { dealLenses, promptFileLenses, withoutLenses } from '../lenses.js'
 import { RECON_LEADS_FILE, sealSteeringInstructions, STEERING_DEFAULTS, STEERING_LIMITS, STEERING_ROLE } from '../steering.js'
 
-interface ScheduledResearchRole { role: string; buildsOn: 'none' | `previous-wave/research-${number}` }
+interface ScheduledResearchRole {
+  role: string; buildsOn: 'none' | `previous-wave/research-${number}`
+  /** A lane that builds on a previous wave and still takes a lens this wave (lanes that build on nothing always take one). */
+  lens?: true
+}
 interface ResolvedProfile {
   credentialSource?: string; fallbackCredentialSources?: readonly string[]; advisor?: AdvisorPolicy
   providerClass: ProviderClass; backend?: ModelBackend; provider?: string; connection?: ModelConnection
@@ -215,17 +219,18 @@ function researchSchedule(plan: AuditManifestV2['researchPlan'], researchers: nu
     }
     return row.map((entry: unknown, index) => {
       if (entry === null || typeof entry !== 'object' || Array.isArray(entry)
-        || Object.keys(entry).some(key => key !== 'role' && key !== 'buildsOn')) {
-        throw new TypeError(`${path}[${index}] must contain only role and buildsOn`)
+        || Object.keys(entry).some(key => key !== 'role' && key !== 'buildsOn' && key !== 'lens')) {
+        throw new TypeError(`${path}[${index}] must contain only role, buildsOn and lens`)
       }
-      const { role, buildsOn = 'none' } = entry as { role?: unknown, buildsOn?: unknown }
+      const { role, buildsOn = 'none', lens } = entry as { role?: unknown, buildsOn?: unknown, lens?: unknown }
       const peer = typeof buildsOn === 'string' ? /^previous-wave\/research-([1-9]\d*)$/.exec(buildsOn)?.[1] : undefined
       if (typeof role !== 'string' || !/^[a-z][a-z0-9-]{0,39}$/.test(role)) throw new TypeError(`${path}[${index}].role is invalid`)
       if (role === STEERING_ROLE) throw new TypeError(`${path}[${index}].role "${STEERING_ROLE}" is reserved for the steering pool`)
       if (buildsOn !== 'none' && (firstWave || peer === undefined || Number(peer) > researchers)) {
         throw new TypeError(`${path}[${index}].buildsOn must be none or previous-wave/research-N for an existing lane`)
       }
-      return { role, buildsOn: buildsOn as ScheduledResearchRole['buildsOn'] }
+      if (lens !== undefined && lens !== true) throw new TypeError(`${path}[${index}].lens must be true when set`)
+      return { role, buildsOn: buildsOn as ScheduledResearchRole['buildsOn'], ...(lens === true ? { lens } : {}) }
     })
   }
   if (plan === null || typeof plan !== 'object' || Array.isArray(plan)
@@ -333,6 +338,8 @@ function compileResearchStage(
     throw new TypeError('research role schedule does not match the core lane count')
   }
   const waves: WaveDefinition[] = []
+  // Tasks whose plan entry sets lens: true take a lens although they build on a previous wave.
+  const lensOptIn = new Set<string>()
   for (let wave = 0; wave < template.count; wave += 1) {
     const schedule = wave === 0
       ? template.schedule.first
@@ -361,6 +368,7 @@ function compileResearchStage(
           ...(pool.steering === true ? { steers: researchPools.filter(other => other.steering !== true)
             .map(other => ({ pool: other.profile.pool ?? other.id, lanes: other.agents })) } : {}),
         }))
+        if (schedule[researcher - 1]?.lens === true) lensOptIn.add(tasks.at(-1)!.id)
       }
     }
     // The required seats of the pools still running; the template's count when every pool runs this wave.
@@ -372,9 +380,9 @@ function compileResearchStage(
   }
   if (lenses !== undefined) {
     // Lens-taking lanes: pools that take lenses in this wave (all waves, or the first lensWaves), lanes that build
-    // on nothing; in task order (pools, then lanes).
+    // on nothing or whose plan entry sets lens: true; in task order (pools, then lanes).
     const takers = waves.map((wave, index) => wave.tasks.filter(task => index < (lenses.pools.get(task.modelPool!) ?? 0)
-      && task.research!.buildsOn === 'none'))
+      && (task.research!.buildsOn === 'none' || lensOptIn.has(task.id))))
     const deal = dealLenses(takers.map(tasks => tasks.length), lenses.ids.length)
     for (const [wave, tasks] of takers.entries()) {
       for (const [lane, task] of tasks.entries()) task.research = { ...task.research!, lens: lenses.ids[deal[wave]![lane]!]! }

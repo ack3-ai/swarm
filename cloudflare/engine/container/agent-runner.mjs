@@ -236,6 +236,8 @@ if (request.backend === 'claude' && request.claudeAccounts !== undefined) {
       ? ['--config', 'agents.enabled=true', '--config', `agents.max_concurrent_threads_per_session=${subagents.maxConcurrent}`]
       : ['--disable', 'multi_agent', '--disable', 'multi_agent_v2', '--config', 'agents.enabled=false']),
     '--disable', 'plugins', '--disable', 'apps', '--disable', 'plugin_sharing',
+    // Codex 0.179 turned this on: it would read other agents' memory files from the audited project.
+    '--disable', 'external_agent_memory_import',
     ...(request.searchConnection?.provider === 'exa' ? codexExaConfig(request.searchConnection, request.searchAttribution)
       : request.enableNativeSearch === true ? ['--enable', 'standalone_web_search', '--config', 'web_search="live"']
       : ['--disable', 'standalone_web_search']),

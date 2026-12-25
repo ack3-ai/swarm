@@ -1,6 +1,6 @@
 {
   "name": "@ack3/cloudflare-experiment-engine",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
@@ -22,19 +22,20 @@
     "slots:seed-sql": "tsc -p tsconfig.release.json && node dist-release/tools/runtime-slot-seed.js",
     "config:deploy": "node tools/render-deploy-config.mjs",
     "config:runtime": "node tools/render-runtime-config.mjs",
-    "test": "vitest run && node --test test/*.test.mjs",
+    "test": "vitest run && pnpm test:node",
+    "test:node": "node --test test/*.test.mjs",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "jose": "6.2.12",
-    "markdown-it": "15.0.2"
+    "jose": "6.3.1",
+    "markdown-it": "15.2.0"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "5.20260918.1",
+    "@cloudflare/workers-types": "5.20261217.1",
     "@types/markdown-it": "14.2.0",
-    "@types/node": "22.18.3",
-    "typescript": "7.0.2",
-    "vitest": "4.1.11",
-    "wrangler": "4.135.0"
+    "@types/node": "22.20.8",
+    "typescript": "7.1.2",
+    "vitest": "4.1.12",
+    "wrangler": "4.176.2"
   }
 }

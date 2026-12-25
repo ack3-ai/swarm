@@ -1,7 +1,10 @@
 // Pinned native adapter compatibility patch. No provider proxy or task replay.
-// Keep SDK HTTP facts before pi-ai flattens errors, and distinguish reported
-// usage (including zero cache) from its initialized, unknown zero counters.
-// Exact source digests fail the build closed when either dependency changes.
+// Distinguish reported usage (including zero cache) from pi-ai's initialized,
+// unknown zero counters, and let a resetting provider window wait instead of
+// using up the ordinary retries. Since DSH 0.3.0 the adapter itself classifies
+// failures by the real HTTP status, Retry-After and request id, so that part of
+// the earlier patch is gone. Exact source digests fail the build closed when a
+// dependency changes.
 import { createHash } from 'node:crypto'
 import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -10,26 +13,12 @@ const root = process.argv[2]
 if (!root) throw new Error('Usage: node patch-dsh-pi.mjs <harness-directory>')
 const edits = [
   {
-    name: '@earendil-works/pi-ai', version: '1.3.0',
+    name: '@earendil-works/pi-ai', version: '1.10.0',
     file: 'dist/api/openai-completions.js',
-    digest: '4b3875e5ec18c5e2d06ce12409feb2554563fd2c392a5c1773af968b265e2bea',
+    digest: '528d9347477e0362545abf35a84a59bb8f5e74d3627011564f77b67f28c12a1c',
     replacements: [
       ['export const stream = (model, context, options) => {', `
-// ACK3: retain only validated provider facts, never the raw SDK error/headers.
-function dshHttpFailure(error) {
-    const status = error?.status;
-    if (!Number.isInteger(status) || status < 400 || status > 599) return undefined;
-    const retry = error.headers?.get?.("retry-after");
-    const delay = typeof retry === "string"
-        ? (/^\\d+(?:\\.\\d+)?$/.test(retry.trim()) ? Number(retry) * 1000 : Date.parse(retry) - Date.now())
-        : NaN;
-    const requestId = error.headers?.get?.("x-request-id") ?? error.headers?.get?.("x-deepseek-request-id");
-    return {
-        status,
-        ...(Number.isFinite(delay) && delay > 0 ? { providerRetryAfterMs: delay } : {}),
-        ...(typeof requestId === "string" && requestId.length > 0 ? { requestId } : {}),
-    };
-}
+// ACK3: usage the provider reported, as opposed to pi-ai's zero-initialized counters.
 function dshReportedUsage(raw) {
     const read = raw.prompt_tokens_details?.cached_tokens ?? raw.prompt_cache_hit_tokens ?? raw.cached_tokens ?? 0;
     const write = raw.prompt_tokens_details?.cache_write_tokens ?? 0;
@@ -43,38 +32,23 @@ export const stream = (model, context, options) => {`.trimStart()],
         '                    output._dshUsageReported = dshReportedUsage(chunk.usage);\n                    output.usage = parseChunkUsage(chunk.usage, model);'],
       ['                    output.usage = parseChunkUsage(choice.usage, model);',
         '                    output._dshUsageReported = dshReportedUsage(choice.usage);\n                    output.usage = parseChunkUsage(choice.usage, model);'],
-      ['            output.errorMessage = formatProviderError(normalizeProviderError(error));',
-        '            output._dshHttpFailure = dshHttpFailure(error);\n            output.errorMessage = formatProviderError(normalizeProviderError(error));'],
     ],
   },
   {
-    name: '@deepseek-ai/dsh-llm-pi-ai', version: '0.2.1-rc.2',
+    name: '@deepseek-ai/dsh-llm-pi-ai', version: '0.3.0-rc.4',
     file: 'lib/index.js',
-    digest: '99b5c20830a52f69641df8a18a39206079b0c725201958cce2c4a934f1d4f7cd',
+    digest: 'ed9e91ce1ee502cf9838a6ccd9dc718fe9ec46b49d99eeb3134135e14b19e83d',
     replacements: [
       ['...usage.cacheRead > 0 ? { cacheReadTokens: usage.cacheRead } : {},', 'cacheReadTokens: usage.cacheRead,'],
       ['...usage.cacheWrite > 0 ? { cacheWriteTokens: usage.cacheWrite } : {}', 'cacheWriteTokens: usage.cacheWrite'],
-      ['function classifyPiAiError(message) {', `
-// ACK3: classify actual SDK HTTP status; never reconstruct status from text.
-function classifyDshHttpError(status, message) {
-    if (status === 401 || status === 403) return "AUTH";
-    if (status === 413) return "INVALID_REQUEST";
-    if (isQuotaExceededError(message)) return QUOTA_EXCEEDED_CODE;
-    if (status === 429) return "RATE_LIMIT";
-    if (status === 400) return "INVALID_REQUEST";
-    if (status >= 500) return "SERVER";
-    return \`HTTP_\${status}\`;
-}
-function classifyPiAiError(message) {`.trimStart()],
-      ['code: classifyPiAiError(text)', 'code: message._dshHttpFailure ? classifyDshHttpError(message._dshHttpFailure.status, text) : classifyPiAiError(text),\n\t\t\t\t\t...message._dshHttpFailure'],
       ['case "done":\n\t\t\tyield {\n\t\t\t\ttype: "usage",', 'case "done":\n\t\t\tif (event.message._dshUsageReported !== false) yield {\n\t\t\t\ttype: "usage",'],
       ['case "error":\n\t\t\tyield {\n\t\t\t\ttype: "usage",', 'case "error":\n\t\t\tif (event.error._dshUsageReported !== false) yield {\n\t\t\t\ttype: "usage",'],
     ],
   },
   {
-    name: '@deepseek-ai/dsh-llm-retry', version: '0.2.1-rc.2',
+    name: '@deepseek-ai/dsh-llm-retry', version: '0.3.0-rc.4',
     file: 'lib/index.js',
-    digest: 'cbb99f1c5038e4a9167aedf333343cb3e3adfb5c9f45a37ef7562b024429d050',
+    digest: '900b58cb0cf68c042b2d212708168e07e6046f4cf07e01e740ea2c664de97a4d',
     replacements: [
       // Keep journal attempt numbers monotonic, but count ordinary failures
       // separately. Rebuild the projection from the native journal on upgrade.
@@ -136,4 +110,4 @@ for (const edit of edits) {
   outputs.push({ path, source })
 }
 for (const { path, source } of outputs) await writeFile(path, source)
-console.log('Patched pinned native DSH/pi HTTP metadata, usage and window retry boundary')
+console.log('Patched pinned native DSH/pi usage and window retry boundary')

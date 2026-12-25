@@ -14,7 +14,7 @@ import { canonicalJson, sha256 } from '../src/canonical.js'
 import { CloudflareRunStore } from '../src/cloudflare-storage.js'
 import { assertCompletedRunDelivery, deliverCompletedRun, registerCompletedRunDelivery,
   type CompletedRunDeliveryMarker } from '../src/completed-run-delivery.js'
-import { RunControlDelivery } from '../src/run-control-delivery.js'
+import { assertRunControlDelivery, RunControlDelivery } from '../src/run-control-delivery.js'
 import type { RunState, RuntimeRelease } from '../src/contracts.js'
 import type { Env } from '../src/env.js'
 import { assertExecutionOwner } from '../src/run-control-executor.js'
@@ -158,6 +158,33 @@ it('registers through the real coordinator route and refuses another runtime or 
   expect((await post({ ...marker, experimentId: 'other-experiment' })).status).toBe(409)
   expect((await post({ ...marker, runtimeRelease: { ...marker.runtimeRelease,
     workerVersionId: '22222222-2222-4222-8222-222222222222' } })).status).toBe(409)
+  expect(f.durable.pending()).toBe(1)
+})
+
+it('registers a command the runtime sent itself, and refuses a fork, another experiment or the front door', async () => {
+  const f = await fixture()
+  const source = readFileSync(new URL('../src/worker.ts', import.meta.url), 'utf8')
+  const code = stripTypeScriptTypes(source.slice(source.indexOf('export class ExperimentCoordinator'),
+    source.indexOf('function sameCursor')).replace('export class', 'class'))
+  const Coordinator = new Function('DurableObject', 'RunControlDelivery', 'assertRunControlDelivery', 'engineRole', 'sha256', 'json',
+    `${code}\nreturn ExperimentCoordinator;`)(
+    class { constructor(public ctx: unknown, public env: unknown) {} }, RunControlDelivery, assertRunControlDelivery,
+    (env: Env) => env.ENGINE_ROLE, sha256, (body: unknown, status = 200) => Response.json(body, { status }))
+  const marker = { schemaVersion: 1, experimentId: f.state.experimentId, auditId: f.state.rootRunId,
+    commandId: 'retire-failed-run', commandDigest: 'a'.repeat(64), expectedRevision: 0, authority: f.state.executionAuthority }
+  const post = (env: unknown, value: unknown) => new Coordinator({ storage: f.durable.storage }, env).fetch(new Request(
+    'https://coordinator/control-deliveries', { method: 'POST', headers: { 'x-ack3-experiment': f.state.experimentId },
+      body: canonicalJson(value) }))
+  const accepted = await post(f.env, marker)
+  expect(accepted.status).toBe(200)
+  expect(await accepted.json()).toEqual({ markerDigest: await sha256(marker) })
+  expect((await post(f.env, marker)).status).toBe(200)
+  expect(f.durable.pending()).toBe(1)
+  expect((await post(f.env, { ...marker, experimentId: 'other-experiment' })).status).toBe(409)
+  expect((await post(f.env, { schemaVersion: 1, kind: 'fork', experimentId: f.state.experimentId, auditId: f.state.rootRunId,
+    commandId: 'fork-1', commandDigest: 'a'.repeat(64), expectedRevision: 0,
+    source: { runId: f.state.runId, state: { generation: 1, digest: 'b'.repeat(64) } } })).status).toBe(409)
+  expect((await post({ ...f.env, ENGINE_ROLE: 'front-door' }, { ...marker, commandId: 'other' })).status).toBe(409)
   expect(f.durable.pending()).toBe(1)
 })
 

@@ -110,7 +110,7 @@ export function compileExperimentConfig(value: unknown, promptContents: unknown,
     }
     if (pool.connection !== undefined) {
       object(pool.connection)
-      rejectUnknownKeys(pool.connection, ['baseUrl', 'apiKeyEnv', 'headersEnv', 'usageWindowWait', 'contextWindow', 'maxTokens', 'costRates'], `audit manifest modelPools[${index}].connection`)
+      rejectUnknownKeys(pool.connection, ['baseUrl', 'apiKeyEnv', 'headersEnv', 'usageWindowWait', 'promptCacheKey', 'contextWindow', 'maxTokens', 'costRates'], `audit manifest modelPools[${index}].connection`)
       if (pool.connection.costRates !== undefined) {
         object(pool.connection.costRates)
         rejectUnknownKeys(pool.connection.costRates,
